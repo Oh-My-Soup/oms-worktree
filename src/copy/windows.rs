@@ -9,6 +9,10 @@ use std::{
 use crate::{error::WorktreeError, types::ReflinkStatus};
 
 pub(super) fn make_writable(path: &Path, mut perms: Permissions) {
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "Windows read-only attribute must be cleared before removing copied worktree files; Unix uses explicit 0o200 mode bits in unix.rs"
+    )]
     perms.set_readonly(false);
     if fs::set_permissions(path, perms).is_err() {
         // Best-effort read-only attribute clearing prior to cleanup retry.
