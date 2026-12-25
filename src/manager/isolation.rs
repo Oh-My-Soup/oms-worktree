@@ -106,9 +106,50 @@ impl WorktreeManager {
         workspace: &IsolatedWorkspace,
         options: CapturePatchOptions,
     ) -> Result<CapturedPatch, WorktreeError> {
+        if !workspace.base_dir.is_absolute() {
+            return Err(WorktreeError::InvalidInput {
+                field: "base_dir",
+                reason: "isolated workspace base_dir must be an absolute path".to_owned(),
+            });
+        }
+        if !workspace.workspace_path.is_absolute() {
+            return Err(WorktreeError::InvalidInput {
+                field: "workspace_path",
+                reason: "isolated workspace_path must be an absolute path".to_owned(),
+            });
+        }
+        let contained_base = self.boundary.resolve(&workspace.base_dir)?;
+        if contained_base.relative.as_os_str().is_empty() {
+            return Err(WorktreeError::InvalidInput {
+                field: "base_dir",
+                reason: "isolated workspace base_dir cannot be worktree root itself".to_owned(),
+            });
+        }
+        let contained_workspace = self.boundary.resolve(&workspace.workspace_path)?;
+        if contained_workspace.relative.as_os_str().is_empty()
+            || !contained_workspace
+                .absolute
+                .starts_with(&contained_base.absolute)
+        {
+            return Err(WorktreeError::InvalidInput {
+                field: "workspace_path",
+                reason: "isolated workspace_path must be contained inside workspace base_dir"
+                    .to_owned(),
+            });
+        }
+
         let patch_text = if let Some(git_dir) = &workspace.baseline_git_dir {
             let contained_git_dir = self.boundary.resolve(git_dir)?;
-            let contained_workspace = self.boundary.resolve(&workspace.workspace_path)?;
+            if !contained_git_dir
+                .absolute
+                .starts_with(&contained_base.absolute)
+            {
+                return Err(WorktreeError::InvalidInput {
+                    field: "baseline_git_dir",
+                    reason: "isolated baseline_git_dir must be contained inside workspace base_dir"
+                        .to_owned(),
+                });
+            }
             let current_tree = self
                 .git
                 .snapshot_tree_with_external_git_dir(
@@ -132,16 +173,34 @@ impl WorktreeManager {
                     .await?
             }
         } else {
+            if !matches!(workspace.strategy, MaterializedStrategy::GitWorktree { .. }) {
+                return Err(WorktreeError::InvalidInput {
+                    field: "baseline_git_dir",
+                    reason: "reflink/copy isolated workspace requires baseline_git_dir".to_owned(),
+                });
+            }
+            if !verify_worktree_belongs_to_repo(
+                &contained_workspace.absolute,
+                &workspace.source_dir,
+            ) {
+                return Err(WorktreeError::InvalidInput {
+                    field: "workspace_path",
+                    reason: "isolated git worktree does not belong to source repository or its .git pointer was tampered with".to_owned(),
+                });
+            }
+            self.git
+                .ensure_no_unsafe_repo_config(&contained_workspace.absolute)
+                .await?;
             let current_tree = self
                 .git
-                .snapshot_tree_in_git_repo(&workspace.workspace_path, &self.temp_index_dir())
+                .snapshot_tree_in_git_repo(&contained_workspace.absolute, &self.temp_index_dir())
                 .await?;
             if current_tree == workspace.baseline_tree {
                 String::new()
             } else {
                 self.git
                     .diff_trees_in_repo(
-                        &workspace.workspace_path,
+                        &contained_workspace.absolute,
                         &workspace.baseline_tree,
                         &current_tree,
                         options.max_patch_bytes,

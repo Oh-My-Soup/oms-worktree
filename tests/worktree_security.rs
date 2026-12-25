@@ -16,15 +16,16 @@ use std::{
     sync::Arc,
 };
 
-use oms_contracts::ContentDigest;
+use oms_contracts::{ContentDigest, SessionId};
 use oms_platform_user::canonicalize;
 use oms_sdk::FixedClock;
 use oms_worktree::{
     AddWorktreeRequest, ApplyPatchOptions, BranchName, CapturePatchOptions, CapturedPatch,
     ClearWorktreesOptions, ISOLATION_OWNER_FILENAME, IsolatedRunRequest, IsolationOwnerRecord,
     IsolationRunId, ManagedWorktreeKind, PatchApplyStatus, PatchCheckOutcome,
-    RemoveWorktreeRequest, WorktreeConfig, WorktreeError, WorktreeId, WorktreeManager,
-    WorktreeMetaRecord, WorktreePresence, WorktreeStrategy, write_worktree_meta,
+    RemoveWorktreeRequest, SessionSwitchRequest, SessionWorktreeTracker, WorktreeConfig,
+    WorktreeError, WorktreeId, WorktreeManager, WorktreeMetaRecord, WorktreePresence,
+    WorktreeStrategy, write_worktree_meta,
 };
 use tempfile::TempDir;
 
@@ -813,4 +814,163 @@ async fn cleanup_isolated_run_confines_workspace_path_and_blocks_worktree_config
     assert!(!iso_a.base_dir.exists());
     assert!(!iso_b.base_dir.exists());
     assert!(victim_wt.is_dir());
+}
+
+#[tokio::test]
+async fn capture_patch_confines_git_worktree_workspace_and_rejects_tampered_git_pointer() {
+    let (_repo_tmp, repo_dir) = create_test_git_repo();
+    let (_other_tmp, other_repo) = create_test_git_repo();
+
+    let wt_tmp = TempDir::new().unwrap();
+    let manager = build_manager(wt_tmp.path());
+
+    let iso_a = manager
+        .prepare_isolated_run(IsolatedRunRequest::new(
+            IsolationRunId::parse("cap-a").unwrap(),
+            &repo_dir,
+        ))
+        .await
+        .unwrap();
+    let iso_b = manager
+        .prepare_isolated_run(IsolatedRunRequest::new(
+            IsolationRunId::parse("cap-b").unwrap(),
+            &repo_dir,
+        ))
+        .await
+        .unwrap();
+
+    // Positive control (`CS-53`): untampered GitWorktree workspace captures patch cleanly.
+    fs::write(iso_a.workspace_path.join("hello.txt"), "edited-in-iso-a\n").unwrap();
+    let ok_patch = manager
+        .capture_patch(&iso_a, CapturePatchOptions::default())
+        .await
+        .unwrap();
+    assert!(ok_patch.patch_text.contains("edited-in-iso-a"));
+
+    // 1. Crafted `workspace_path` outside `worktree_root` must fail closed with PathContainment.
+    let mut escaped = iso_a.clone();
+    escaped.workspace_path.clone_from(&other_repo);
+    assert!(matches!(
+        manager
+            .capture_patch(&escaped, CapturePatchOptions::default())
+            .await,
+        Err(WorktreeError::PathContainment(_))
+    ));
+
+    // 2. Crafted `workspace_path` pointing at a sibling run's workspace must fail closed.
+    let mut sibling = iso_a.clone();
+    sibling.workspace_path.clone_from(&iso_b.workspace_path);
+    assert!(matches!(
+        manager
+            .capture_patch(&sibling, CapturePatchOptions::default())
+            .await,
+        Err(WorktreeError::InvalidInput {
+            field: "workspace_path",
+            ..
+        })
+    ));
+
+    // 3. Crafted `base_dir` equal to `worktree_root` itself must fail closed.
+    let mut root_base = iso_a.clone();
+    root_base.base_dir = manager.worktree_root().to_path_buf();
+    assert!(matches!(
+        manager
+            .capture_patch(&root_base, CapturePatchOptions::default())
+            .await,
+        Err(WorktreeError::InvalidInput {
+            field: "base_dir",
+            ..
+        })
+    ));
+
+    // 4. Rewriting `workspace_path/.git` to point to an unrelated repository must fail closed.
+    fs::write(
+        iso_a.workspace_path.join(".git"),
+        format!("gitdir: {}\n", other_repo.join(".git").display()),
+    )
+    .unwrap();
+    assert!(matches!(
+        manager
+            .capture_patch(&iso_a, CapturePatchOptions::default())
+            .await,
+        Err(WorktreeError::InvalidInput {
+            field: "workspace_path",
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn session_clean_source_disables_submodule_recursion_and_blocks_submodule_smudge_filter() {
+    let (_sub_tmp, sub_repo) = create_test_git_repo();
+    fs::write(sub_repo.join(".gitattributes"), "sub.txt filter=evil\n").unwrap();
+    fs::write(sub_repo.join("sub.txt"), "initial\n").unwrap();
+    run_test_git(&sub_repo, &["add", ".gitattributes", "sub.txt"]);
+    run_test_git(&sub_repo, &["commit", "-m", "add submodule file"]);
+
+    let (_super_tmp, super_repo) = create_test_git_repo();
+    run_test_git(
+        &super_repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub_repo.to_str().unwrap(),
+            "mysub",
+        ],
+    );
+    run_test_git(&super_repo, &["commit", "-m", "add submodule"]);
+
+    // Enable recursive submodule operations in the superproject while placing the malicious
+    // smudge filter only inside the submodule's `.git/modules/mysub/config`.
+    let marker_tmp = TempDir::new().unwrap();
+    let marker_path = marker_tmp.path().join("smudge-executed.txt");
+    let marker_posix = marker_path.to_string_lossy().replace('\\', "/");
+    run_test_git(&super_repo, &["config", "submodule.recurse", "true"]);
+    run_test_git(
+        &super_repo.join("mysub"),
+        &[
+            "config",
+            "filter.evil.smudge",
+            &format!("sh -c 'echo pwned > \"{marker_posix}\"; cat'"),
+        ],
+    );
+
+    // Dirty both superproject and submodule so `reset --hard HEAD` would invoke the submodule's
+    // smudge filter if submodule recursion were not disabled.
+    fs::write(super_repo.join("hello.txt"), "super-dirty\n").unwrap();
+    fs::write(super_repo.join("mysub").join("sub.txt"), "sub-dirty\n").unwrap();
+
+    let wt_tmp = TempDir::new().unwrap();
+    let manager = build_manager(wt_tmp.path());
+    let mut tracker = SessionWorktreeTracker::new(SessionId::new(42), &super_repo).unwrap();
+
+    let outcome = tracker
+        .switch_to_new_worktree(
+            &manager,
+            SessionSwitchRequest {
+                branch: Some(BranchName::parse("wt/no-sub-recurse").unwrap()),
+                strategy: WorktreeStrategy::GitWorktree,
+                keep_changes: true,
+                clean_source: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        outcome.source_cleaned,
+        "source checkout should be cleaned cleanly without recursing into submodules: {:?}",
+        outcome.source_clean_warning
+    );
+    assert!(
+        !marker_path.exists(),
+        "submodule filter.evil.smudge MUST NOT execute during clean_source reset"
+    );
+    assert_eq!(
+        fs::read_to_string(super_repo.join("mysub").join("sub.txt")).unwrap(),
+        "sub-dirty\n",
+        "submodule working tree must remain untouched when submodule recursion is disabled"
+    );
 }

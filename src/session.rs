@@ -525,7 +525,7 @@ async fn clean_source_checkout(
         .run_in_dir(
             source_cwd,
             "reset",
-            &os_args(&["reset", "--hard", "HEAD"]),
+            &os_args(&["reset", "--no-recurse-submodules", "--hard", "HEAD"]),
             &[],
             None,
             None,

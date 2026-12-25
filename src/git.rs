@@ -54,7 +54,7 @@ const UNSAFE_GIT_CONFIG_REGEX: &str = r"^(filter\.|merge\..+\.driver$|core\.work
 /// filesystem monitors, external diff programs, background GC, or GPG pinentry, host global
 /// excludes/attributes files cannot leak in, and non-ASCII paths and `a/`/`b/` diff prefixes
 /// remain deterministic across repositories.
-const SAFE_GIT_CONFIG_ARGS: [&str; 32] = [
+const SAFE_GIT_CONFIG_ARGS: [&str; 34] = [
     "-c",
     "core.fsmonitor=false",
     "-c",
@@ -88,6 +88,8 @@ const SAFE_GIT_CONFIG_ARGS: [&str; 32] = [
     "commit.gpgSign=false",
     "-c",
     "tag.gpgSign=false",
+    "-c",
+    "submodule.recurse=false",
     "-c",
     "core.autocrlf=false",
     "-c",
