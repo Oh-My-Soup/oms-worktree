@@ -2,8 +2,10 @@
 //! (`status`).
 
 use std::{
+    ffi::OsStr,
     fmt::Write as _,
-    fs, io,
+    fs,
+    io::{self, Read as _},
     path::{Path, PathBuf},
 };
 
@@ -129,7 +131,8 @@ impl WorktreeManager {
 
         // Case 1: Git checkout or linked Git worktree.
         if resolved_path.join(".git").exists() {
-            let head_commit = self.git.resolve_head(&resolved_path).await?;
+            let repo = self.git.discover_repo(&resolved_path).await?;
+            let head_commit = repo.head_commit;
             let current_branch = self.git.current_branch(&resolved_path).await?;
             let porcelain = self.git.status_porcelain(&resolved_path).await?;
 
@@ -188,14 +191,6 @@ impl WorktreeManager {
         let maybe_base_dir = resolved_path.parent();
         let baseline_git = maybe_base_dir.map(|parent| parent.join(SANDBOX_BASELINE_GIT_DIRNAME));
         if let Some(git_dir) = baseline_git.filter(|path| path.is_dir()) {
-            let current_tree = self
-                .git
-                .snapshot_tree_with_external_git_dir(
-                    &git_dir,
-                    &resolved_path,
-                    &self.temp_index_dir(),
-                )
-                .await?;
             let meta = maybe_base_dir
                 .and_then(|parent| parent.file_name())
                 .and_then(|name| name.to_str())
@@ -204,6 +199,16 @@ impl WorktreeManager {
             let baseline_tree = meta
                 .as_ref()
                 .and_then(|record| record.baseline_tree.as_ref());
+            let current_tree = self
+                .git
+                .snapshot_tree_with_external_git_dir(
+                    &git_dir,
+                    &resolved_path,
+                    &self.temp_index_dir(),
+                    baseline_tree,
+                    &[],
+                )
+                .await?;
 
             let (dirty, changed_files) = if let Some(base_tree) = baseline_tree {
                 if base_tree == &current_tree {
@@ -430,27 +435,18 @@ fn classify_git_worktree_entry(
     } else {
         base_dir.join(&gitdir_raw)
     };
+    let verified_parent_repo = verify_git_worktree_link(&parent_gitdir_path, dot_git);
     let parent_gitdir = canonicalize(&parent_gitdir_path).unwrap_or(parent_gitdir_path);
-
-    let derived_parent_repo = parent_gitdir
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .map(Path::to_path_buf);
 
     let (source_dir, branch, orphan_reason) = if let Some(record) = meta {
         // Trust OMS's protected `.oms-meta/<id>.json` provenance ahead of the mutable `.git`
         // pointer inside the worktree so tampering with `.git` cannot redirect `list`/`remove`
-        // onto another repository.
+        // onto another repository or sibling worktree.
         let trusted_source =
             canonicalize(&record.source_dir).unwrap_or_else(|_| record.source_dir.clone());
-        let expected_worktrees_dir = canonicalize(&trusted_source.join(".git").join("worktrees"));
-        let pointer_matches_provenance = parent_gitdir.is_dir()
-            && derived_parent_repo.as_ref().is_some_and(|derived| {
-                canonicalize(derived).unwrap_or_else(|_| derived.clone()) == trusted_source
-            })
-            && expected_worktrees_dir
-                .is_ok_and(|expected| parent_gitdir.parent() == Some(expected.as_path()));
+        let pointer_matches_provenance = verified_parent_repo
+            .as_deref()
+            .is_some_and(|verified| verified == trusted_source.as_path());
 
         let branch = if pointer_matches_provenance {
             read_head_branch(&parent_gitdir.join("HEAD")).or_else(|| record.branch.clone())
@@ -463,25 +459,30 @@ fn classify_git_worktree_entry(
         } else if !parent_gitdir.is_dir() {
             Some("parent repo no longer tracks this worktree".to_owned())
         } else if !pointer_matches_provenance {
-            Some("`.git` pointer does not match recorded parent repository provenance".to_owned())
+            Some(
+                "`.git` pointer does not match recorded parent repository provenance or back-pointer"
+                    .to_owned(),
+            )
         } else {
             None
         };
 
         (Some(trusted_source), branch, orphan_reason)
-    } else {
+    } else if let Some(verified_repo) = verified_parent_repo {
         let branch = read_head_branch(&parent_gitdir.join("HEAD"));
-        let orphan_reason = if !parent_gitdir.is_dir() {
-            Some("parent repo no longer tracks this worktree".to_owned())
-        } else if derived_parent_repo
-            .as_ref()
-            .is_some_and(|repo| !repo.is_dir())
-        {
-            Some("parent repository directory missing".to_owned())
-        } else {
-            None
-        };
-        (derived_parent_repo, branch, orphan_reason)
+        (Some(verified_repo), branch, None)
+    } else {
+        // Never attribute an unverified `.git` pointer (missing `.oms-meta` and failing
+        // `<repo>/.git/worktrees` parentage or `<parent_gitdir>/gitdir` back-pointer verification)
+        // to an external repository, so `list` and `remove` cannot mutate unrelated repos.
+        (
+            None,
+            None,
+            Some(
+                "unverified `.git` pointer (missing provenance metadata and worktree back-pointer verification failed)"
+                    .to_owned(),
+            ),
+        )
     };
 
     ManagedWorktreeEntry {
@@ -494,6 +495,56 @@ fn classify_git_worktree_entry(
         reflink_status: None,
         orphan_reason,
     }
+}
+
+/// Verify that `parent_gitdir_path` is a real linked-worktree admin directory directly under
+/// `<repo>/.git/worktrees/` whose `gitdir` back-pointer resolves back to `dot_git`.
+fn verify_git_worktree_link(parent_gitdir_path: &Path, dot_git: &Path) -> Option<PathBuf> {
+    let raw_meta = fs::symlink_metadata(parent_gitdir_path).ok()?;
+    if raw_meta.file_type().is_symlink() || !raw_meta.is_dir() {
+        return None;
+    }
+    let parent_gitdir = canonicalize(parent_gitdir_path).ok()?;
+    let worktrees_dir = parent_gitdir.parent()?;
+    if worktrees_dir.file_name() != Some(OsStr::new("worktrees")) {
+        return None;
+    }
+    let repo_dot_git = worktrees_dir.parent()?;
+    if repo_dot_git.file_name() != Some(OsStr::new(".git")) {
+        return None;
+    }
+    let repo_dot_git_meta = fs::symlink_metadata(repo_dot_git).ok()?;
+    if repo_dot_git_meta.file_type().is_symlink() || !repo_dot_git_meta.is_dir() {
+        return None;
+    }
+    let parent_repo = repo_dot_git.parent()?;
+    if !parent_repo.is_dir() {
+        return None;
+    }
+    let expected_worktrees = canonicalize(&parent_repo.join(".git").join("worktrees")).ok()?;
+    let actual_worktrees = canonicalize(worktrees_dir).ok()?;
+    if actual_worktrees != expected_worktrees {
+        return None;
+    }
+
+    let back_raw =
+        read_bounded_small_text(&parent_gitdir.join("gitdir"), MAX_DOT_GIT_POINTER_BYTES).ok()?;
+    let back_trimmed = back_raw.trim();
+    if back_trimmed.is_empty() {
+        return None;
+    }
+    let back_path = if Path::new(back_trimmed).is_absolute() {
+        PathBuf::from(back_trimmed)
+    } else {
+        parent_gitdir.join(back_trimmed)
+    };
+    let canonical_back = canonicalize(&back_path).ok()?;
+    let canonical_dot_git = canonicalize(dot_git).ok()?;
+    if canonical_back != canonical_dot_git {
+        return None;
+    }
+
+    Some(canonicalize(parent_repo).unwrap_or_else(|_| parent_repo.to_path_buf()))
 }
 
 fn read_head_branch(head_path: &Path) -> Option<BranchName> {
@@ -517,7 +568,17 @@ fn read_bounded_small_text(path: &Path, limit: u64) -> io::Result<String> {
             "file exceeds bounded inspection limit",
         ));
     }
-    fs::read_to_string(path)
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut buf)?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds bounded inspection limit",
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file is not valid UTF-8"))
 }
 
 fn compute_git_status_fingerprint(

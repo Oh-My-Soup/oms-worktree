@@ -58,7 +58,11 @@ impl WorktreeManager {
                 }
                 EffectiveAddStrategy::Git(repo)
             }
-            WorktreeStrategy::ReflinkCopy => EffectiveAddStrategy::Reflink(repo_probe.ok()),
+            WorktreeStrategy::ReflinkCopy => match repo_probe {
+                Ok(repo) => EffectiveAddStrategy::Reflink(Some(repo)),
+                Err(WorktreeError::NotAGitRepository { .. }) => EffectiveAddStrategy::Reflink(None),
+                Err(other) => return Err(other),
+            },
             WorktreeStrategy::Auto => match repo_probe {
                 Ok(repo) if repo.head_commit.is_some() => EffectiveAddStrategy::Git(repo),
                 Ok(repo) => EffectiveAddStrategy::Reflink(Some(repo)),
@@ -116,6 +120,7 @@ impl WorktreeManager {
                 if parent_repo.is_dir() {
                     let lock = self.repo_lock(parent_repo);
                     let _guard = lock.lock().await;
+                    self.git.ensure_no_unsafe_repo_config(parent_repo).await?;
 
                     let branch_moved = if let (Some(branch), Some(base_sha)) = (
                         entry.branch.as_ref(),
@@ -280,16 +285,7 @@ impl WorktreeManager {
         let lock = self.repo_lock(&repo.primary_root);
         let _guard = lock.lock().await;
 
-        let base_ref_str = request
-            .base_ref
-            .as_ref()
-            .map_or("HEAD", crate::types::GitRef::as_str);
-        let base_commit = self
-            .git
-            .resolve_commit(&repo.repo_root, base_ref_str)
-            .await?;
-
-        match &request.checkout_mode {
+        let base_commit = match &request.checkout_mode {
             WorktreeCheckoutMode::CreateBranch {
                 branch,
                 force_reset,
@@ -300,6 +296,13 @@ impl WorktreeManager {
                         branch: branch.to_string(),
                     });
                 }
+                let base_ref_str = request
+                    .base_ref
+                    .as_ref()
+                    .map_or("HEAD", crate::types::GitRef::as_str);
+                self.git
+                    .resolve_commit(&repo.repo_root, base_ref_str)
+                    .await?
             }
             WorktreeCheckoutMode::ExistingBranch { branch } => {
                 if !self.git.branch_exists(&repo.repo_root, branch).await? {
@@ -308,9 +311,20 @@ impl WorktreeManager {
                         reason: format!("branch `{branch}` does not exist"),
                     });
                 }
+                self.git
+                    .resolve_commit(&repo.repo_root, &branch.full_ref())
+                    .await?
             }
-            WorktreeCheckoutMode::Detached => {}
-        }
+            WorktreeCheckoutMode::Detached => {
+                let base_ref_str = request
+                    .base_ref
+                    .as_ref()
+                    .map_or("HEAD", crate::types::GitRef::as_str);
+                self.git
+                    .resolve_commit(&repo.repo_root, base_ref_str)
+                    .await?
+            }
+        };
 
         let carried_patch = if request.keep_changes {
             self.capture_repo_uncommitted_patch(&repo.repo_root, &base_commit)
@@ -451,12 +465,26 @@ impl WorktreeManager {
             return Err(err);
         }
 
+        let tracked_ignored = if maybe_repo.is_some() {
+            match self.git.tracked_ignored_files(&canonical_source).await {
+                Ok(paths) => paths,
+                Err(err) => {
+                    let _cleanup = remove_dir_confined(&base_dir, &self.boundary);
+                    return Err(err);
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
         let baseline_tree = match self
             .git
             .snapshot_tree_with_external_git_dir(
                 &baseline_git_dir,
                 &workspace_dir,
                 &self.temp_index_dir(),
+                None,
+                &tracked_ignored,
             )
             .await
         {

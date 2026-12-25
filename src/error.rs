@@ -150,7 +150,8 @@ pub enum WorktreeError {
         stderr: String,
     },
 
-    /// Repository Git configuration defines executable filters or merge drivers (`CS-34`).
+    /// Repository Git configuration defines executable filters, merge drivers, or `core.worktree`
+    /// overrides (`CS-34`).
     #[error("unsafe git repository configuration in {}: {reason}", path.display())]
     UnsafeGitConfig {
         /// Path of the repository with unsafe configuration.
@@ -248,10 +249,18 @@ fn redact_url_userinfo(input: &str) -> String {
     output
 }
 
-/// Redact bearer tokens, common API token prefixes, and sensitive `key=value` fragments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextTokenRedaction {
+    None,
+    RedactNext,
+    SensitiveHeaderValue,
+}
+
+/// Redact bearer/basic/token auth headers, colon-separated secret headers, common API token
+/// prefixes, and sensitive `key=value` / URL query fragments.
 fn redact_secret_tokens(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut prev_was_auth_scheme = false;
+    let mut pending = NextTokenRedaction::None;
     let mut chars = input.char_indices().peekable();
 
     while let Some(&(start, ch)) = chars.peek() {
@@ -269,7 +278,7 @@ fn redact_secret_tokens(input: &str) -> String {
                 let _consumed = chars.next();
             }
             if saw_newline {
-                prev_was_auth_scheme = false;
+                pending = NextTokenRedaction::None;
             }
             if let Some(ws_slice) = input.get(start..end) {
                 out.push_str(ws_slice);
@@ -289,20 +298,43 @@ fn redact_secret_tokens(input: &str) -> String {
             continue;
         };
 
-        if prev_was_auth_scheme {
-            out.push_str(REDACTED_PLACEHOLDER);
-            prev_was_auth_scheme = false;
-            continue;
+        match pending {
+            NextTokenRedaction::RedactNext => {
+                out.push_str(REDACTED_PLACEHOLDER);
+                pending = NextTokenRedaction::None;
+                continue;
+            }
+            NextTokenRedaction::SensitiveHeaderValue => {
+                if is_auth_scheme(word) {
+                    out.push_str(word);
+                    pending = NextTokenRedaction::RedactNext;
+                } else {
+                    out.push_str(REDACTED_PLACEHOLDER);
+                    pending = NextTokenRedaction::None;
+                }
+                continue;
+            }
+            NextTokenRedaction::None => {}
         }
+
         if word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic") {
             out.push_str(word);
-            prev_was_auth_scheme = true;
+            pending = NextTokenRedaction::RedactNext;
             continue;
         }
-        prev_was_auth_scheme = false;
+        if let Some(header_name) = word.strip_suffix(':') {
+            if is_sensitive_header_name(header_name) {
+                out.push_str(word);
+                pending = NextTokenRedaction::SensitiveHeaderValue;
+                continue;
+            }
+        }
 
         if looks_like_prefixed_secret(word) {
             out.push_str(REDACTED_PLACEHOLDER);
+        } else if let Some((redacted_colon, next_state)) = redact_sensitive_colon_kv(word) {
+            out.push_str(&redacted_colon);
+            pending = next_state;
         } else if let Some(redacted_kv) = redact_sensitive_kv(word) {
             out.push_str(&redacted_kv);
         } else {
@@ -310,6 +342,12 @@ fn redact_secret_tokens(input: &str) -> String {
         }
     }
     out
+}
+
+fn is_auth_scheme(word: &str) -> bool {
+    word.eq_ignore_ascii_case("bearer")
+        || word.eq_ignore_ascii_case("basic")
+        || word.eq_ignore_ascii_case("token")
 }
 
 fn looks_like_prefixed_secret(token: &str) -> bool {
@@ -320,9 +358,15 @@ fn looks_like_prefixed_secret(token: &str) -> bool {
         "ghs_",
         "ghr_",
         "github_pat_",
+        "glpat-",
+        "gloas-",
+        "gldt-",
+        "glrt-",
         "sk-",
         "xoxb-",
         "xoxp-",
+        "xoxa-",
+        "xoxr-",
         "AKIA",
         "ASIA",
     ];
@@ -331,24 +375,81 @@ fn looks_like_prefixed_secret(token: &str) -> bool {
     trimmed.len() >= 12 && PREFIXES.iter().any(|prefix| trimmed.starts_with(prefix))
 }
 
-fn redact_sensitive_kv(word: &str) -> Option<String> {
-    let (key, val) = word.split_once('=')?;
-    if val.is_empty() {
-        return None;
-    }
+fn is_sensitive_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
-    let sensitive = lower.contains("token")
+    lower.contains("token")
         || lower.contains("secret")
         || lower.contains("password")
         || lower.contains("passwd")
         || lower.contains("api_key")
+        || lower.contains("api-key")
         || lower.contains("apikey")
-        || lower.contains("authorization");
-    if sensitive {
-        Some(format!("{key}={REDACTED_PLACEHOLDER}"))
-    } else {
-        None
+        || lower.contains("authorization")
+        || lower.contains("private_key")
+        || lower.contains("private-key")
+}
+
+fn is_sensitive_header_name(name: &str) -> bool {
+    let trimmed = name.trim_matches(|ch: char| matches!(ch, '"' | '\'' | '(' | '['));
+    !trimmed.is_empty()
+        && trimmed
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && is_sensitive_key(trimmed)
+}
+
+fn redact_sensitive_colon_kv(word: &str) -> Option<(String, NextTokenRedaction)> {
+    if word.contains("://") {
+        return None;
     }
+    let (key, val) = word.split_once(':')?;
+    if val.is_empty() || !is_sensitive_header_name(key) {
+        return None;
+    }
+    if is_auth_scheme(val) {
+        return Some((word.to_owned(), NextTokenRedaction::RedactNext));
+    }
+    Some((
+        format!("{key}:{REDACTED_PLACEHOLDER}"),
+        NextTokenRedaction::None,
+    ))
+}
+
+fn redact_sensitive_kv(word: &str) -> Option<String> {
+    if !word.contains('=') {
+        return None;
+    }
+    let mut out = String::with_capacity(word.len());
+    let mut changed = false;
+    let mut segment_start = 0usize;
+
+    for (idx, ch) in word.char_indices() {
+        if matches!(ch, '?' | '&' | ';' | '#') {
+            if let Some(segment) = word.get(segment_start..idx) {
+                changed |= push_redacted_kv_segment(segment, &mut out);
+            }
+            out.push(ch);
+            segment_start = idx.saturating_add(ch.len_utf8());
+        }
+    }
+    if let Some(tail) = word.get(segment_start..) {
+        changed |= push_redacted_kv_segment(tail, &mut out);
+    }
+
+    changed.then_some(out)
+}
+
+fn push_redacted_kv_segment(segment: &str, out: &mut String) -> bool {
+    if let Some((key, val)) = segment.split_once('=') {
+        if !val.is_empty() && (is_sensitive_key(key) || looks_like_prefixed_secret(val)) {
+            out.push_str(key);
+            out.push('=');
+            out.push_str(REDACTED_PLACEHOLDER);
+            return true;
+        }
+    }
+    out.push_str(segment);
+    false
 }
 
 fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> String {
@@ -403,6 +504,36 @@ mod tests {
         assert!(redacted.contains("Basic\t<redacted>"), "{redacted}");
         assert!(redacted.contains("Bearer   <redacted>"), "{redacted}");
         assert!(redacted.contains("next_line_not_secret"), "{redacted}");
+    }
+
+    #[test]
+    fn redacts_query_secrets_token_auth_glpat_and_colon_headers_without_corrupting_paths() {
+        let raw = "fatal: failed GET https://gitlab.example/api/repo?ref=main&access_token=super_query_secret&branch=dev\n\
+                   Authorization: Token raw_token_value_999\n\
+                   x-api-key: colon_spaced_secret\n\
+                   X-API-Key:colon_compact_secret\n\
+                   token glpat-0123456789abcdef\n\
+                   at src/auth_token.rs:42";
+        let redacted = redact_sensitive_text(raw);
+        assert!(!redacted.contains("super_query_secret"), "{redacted}");
+        assert!(!redacted.contains("raw_token_value_999"), "{redacted}");
+        assert!(!redacted.contains("colon_spaced_secret"), "{redacted}");
+        assert!(!redacted.contains("colon_compact_secret"), "{redacted}");
+        assert!(!redacted.contains("glpat-0123456789abcdef"), "{redacted}");
+        assert!(
+            redacted.contains(
+                "https://gitlab.example/api/repo?ref=main&access_token=<redacted>&branch=dev"
+            ),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("Authorization: Token <redacted>"),
+            "{redacted}"
+        );
+        assert!(redacted.contains("x-api-key: <redacted>"), "{redacted}");
+        assert!(redacted.contains("X-API-Key:<redacted>"), "{redacted}");
+        assert!(redacted.contains("token <redacted>"), "{redacted}");
+        assert!(redacted.contains("src/auth_token.rs:42"), "{redacted}");
     }
 
     #[test]

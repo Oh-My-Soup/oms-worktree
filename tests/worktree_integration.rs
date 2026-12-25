@@ -38,6 +38,7 @@ fn run_test_git(dir: &Path, args: &[&str]) -> String {
         )
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["-c", "core.excludesFile=", "-c", "core.attributesFile="])
         .arg("-C")
         .arg(dir)
         .args(args)

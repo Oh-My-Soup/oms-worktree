@@ -23,7 +23,7 @@ use crate::{
     copy::CopyLimits,
     error::WorktreeError,
     git::{DEFAULT_GIT_TIMEOUT, DEFAULT_MAX_GIT_OUTPUT_BYTES, GitRunner},
-    ownership::{WORKTREE_META_FILENAME, read_worktree_meta, write_worktree_meta},
+    ownership::{read_meta_record_file, read_worktree_meta, write_worktree_meta},
     patch::DEFAULT_MAX_PATCH_BYTES,
     types::{
         BranchName, CommitSha, GitRef, IsolationRunId, ManagedWorktreeKind, MaterializedStrategy,
@@ -87,7 +87,9 @@ pub struct AddWorktreeRequest {
     pub checkout_mode: WorktreeCheckoutMode,
     /// Optional explicit directory slug (derived from branch or source folder name when `None`).
     pub slug: Option<WorktreeSlug>,
-    /// Base Git commit-ish to check out (`HEAD` when `None`). Ignored for non-git snapshots.
+    /// Base Git commit-ish to check out (`HEAD` when `None`). Ignored for
+    /// [`WorktreeCheckoutMode::ExistingBranch`] (which resolves the branch tip) and non-git
+    /// snapshots.
     pub base_ref: Option<GitRef>,
     /// Materialization strategy (`GitWorktree`, `ReflinkCopy`, or `Auto`).
     pub strategy: WorktreeStrategy,
@@ -511,24 +513,12 @@ impl WorktreeManager {
         id: &WorktreeId,
     ) -> Result<Option<crate::ownership::WorktreeMetaRecord>, WorktreeError> {
         let path = self.meta_record_path(id);
-        if path.is_file() {
-            let bytes = fs::read(&path).map_err(|source| WorktreeError::Io {
-                operation: "read worktree provenance record",
-                source,
-            })?;
-            return serde_json::from_slice(&bytes).map(Some).map_err(|err| {
-                WorktreeError::Metadata {
-                    operation: "parse worktree provenance record",
-                    reason: err.to_string(),
-                }
-            });
+        if let Some(record) = read_meta_record_file(&path)? {
+            return Ok(Some(record));
         }
-        // Fallback: check legacy/in-dir sidecar if present.
+        // Fallback: check legacy/in-dir sidecar if present (also bounded and symlink-safe).
         let base_dir = self.boundary.as_path().join(id.as_str());
-        if base_dir.join(WORKTREE_META_FILENAME).is_file() {
-            return read_worktree_meta(&base_dir);
-        }
-        Ok(None)
+        read_worktree_meta(&base_dir)
     }
 
     pub(crate) fn delete_meta_record(&self, id: &WorktreeId) {
@@ -559,5 +549,57 @@ impl WorktreeManager {
             map.entry(key)
                 .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ownership::WorktreeMetaRecord;
+
+    #[test]
+    fn load_meta_record_rejects_oversized_and_symlinked_provenance_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = WorktreeManager::new(WorktreeConfig::new(tmp.path())).unwrap();
+
+        // Positive control: normal provenance record loads cleanly.
+        let valid_id = WorktreeId::parse("valid-wt").unwrap();
+        let record = WorktreeMetaRecord {
+            worktree_id: valid_id.clone(),
+            kind: ManagedWorktreeKind::SnapshotSandbox,
+            source_dir: tmp.path().to_path_buf(),
+            branch: None,
+            base_commit: None,
+            baseline_tree: None,
+            created_at_ms: 1,
+            session_id: None,
+            run_id: None,
+            reflink_status: None,
+        };
+        manager.save_meta_record(&record).unwrap();
+        assert_eq!(manager.load_meta_record(&valid_id).unwrap(), Some(record));
+
+        // Oversized provenance record exceeding the bounded sidecar cap fails closed.
+        let big_id = WorktreeId::parse("oversized-wt").unwrap();
+        let big_path = manager.meta_record_path(&big_id);
+        fs::write(&big_path, vec![b' '; 80 * 1024]).unwrap();
+        assert!(matches!(
+            manager.load_meta_record(&big_id),
+            Err(WorktreeError::Io { .. })
+        ));
+
+        // Symlinked provenance record fails closed instead of following the link.
+        #[cfg(unix)]
+        {
+            let target_file = tmp.path().join("outside-target.json");
+            fs::write(&target_file, "{}").unwrap();
+            let sym_id = WorktreeId::parse("symlink-wt").unwrap();
+            let sym_path = manager.meta_record_path(&sym_id);
+            std::os::unix::fs::symlink(&target_file, &sym_path).unwrap();
+            assert!(matches!(
+                manager.load_meta_record(&sym_id),
+                Err(WorktreeError::Io { .. })
+            ));
+        }
     }
 }

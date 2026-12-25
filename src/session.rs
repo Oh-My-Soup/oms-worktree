@@ -517,7 +517,7 @@ async fn clean_source_checkout(
 ) -> (bool, Option<String>) {
     let lock = manager.repo_lock(source_cwd);
     let _guard = lock.lock().await;
-    if let Err(err) = manager.git.ensure_no_unsafe_repo_config(source_cwd).await {
+    if let Err(err) = manager.git.discover_repo(source_cwd).await {
         return (false, Some(sanitize_terminal_text(&err.to_string())));
     }
     let reset = manager

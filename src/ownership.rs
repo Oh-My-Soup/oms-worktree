@@ -10,7 +10,8 @@ mod unix;
 mod windows;
 
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read as _},
     path::{Path, PathBuf},
 };
 
@@ -183,8 +184,15 @@ pub fn write_worktree_meta(
 
 /// Read a [`WorktreeMetaRecord`] sidecar from `base_dir`, returning `Ok(None)` if absent.
 pub fn read_worktree_meta(base_dir: &Path) -> Result<Option<WorktreeMetaRecord>, WorktreeError> {
-    let path = base_dir.join(WORKTREE_META_FILENAME);
-    let bytes = match read_bounded_sidecar(&path) {
+    read_meta_record_file(&base_dir.join(WORKTREE_META_FILENAME))
+}
+
+/// Read and parse a bounded, non-symlink [`WorktreeMetaRecord`] JSON file at `path`, returning
+/// `Ok(None)` only when `path` does not exist.
+pub(crate) fn read_meta_record_file(
+    path: &Path,
+) -> Result<Option<WorktreeMetaRecord>, WorktreeError> {
+    let bytes = match read_bounded_sidecar(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
@@ -216,5 +224,15 @@ fn read_bounded_sidecar(path: &Path) -> io::Result<Vec<u8>> {
             "sidecar exceeds maximum allowed size",
         ));
     }
-    fs::read(path)
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SIDECAR_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SIDECAR_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "sidecar exceeds maximum allowed size",
+        ));
+    }
+    Ok(bytes)
 }

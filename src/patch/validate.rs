@@ -4,20 +4,37 @@ use std::collections::BTreeSet;
 
 use oms_contracts::RelativeResourcePath;
 
+use super::paths::{parse_diff_git_paths, strip_diff_prefix, unquote_git_path};
 use crate::{
     error::WorktreeError, patch::MAX_PATCH_TOUCHED_FILES, sanitize::validate_patch_relative_path,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitHeaderState {
+    old_path: String,
+    new_path: String,
+    saw_minus: bool,
+    minus_is_dev_null: bool,
+    saw_plus: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PatchParseState {
-    Header { allow_trailing_no_newline: bool },
+    ExpectDiffGit,
+    GitHeader(GitHeaderState),
+    AfterHunk { allow_trailing_no_newline: bool },
     InHunk { old_rem: usize, new_rem: usize },
     InBinaryPatchExpectMethod { stanzas_seen: u8 },
     InBinaryPatchData { stanzas_seen: u8 },
     InBinaryPatchAfterStanza { stanzas_seen: u8 },
 }
 
-/// Extract and validate every touched path from unified diff headers.
+/// Extract and validate every touched path from Git unified diff headers.
+///
+/// Requires every file section to start with a `diff --git` header (rejecting headerless
+/// traditional sections where `git apply`'s `find_name_traditional()` strips space-separated
+/// timestamps) and verifies that `---`, `+++`, `rename`, and `copy` paths match the active
+/// `diff --git` header.
 pub(super) fn extract_and_validate_patch_paths(
     patch_text: &str,
     allow_symlink_patches: bool,
@@ -29,19 +46,17 @@ pub(super) fn extract_and_validate_patch_paths(
     }
 
     let mut paths = BTreeSet::new();
-    let mut state = PatchParseState::Header {
-        allow_trailing_no_newline: false,
-    };
+    let mut state = PatchParseState::ExpectDiffGit;
     let mut saw_header = false;
 
     for raw_line in patch_text.lines() {
         let line = raw_line.trim_end_matches('\r');
 
-        match state {
+        state = match state {
             PatchParseState::InHunk { old_rem, new_rem } => {
                 let (next_old, next_new) = consume_hunk_line(line, old_rem, new_rem)?;
-                state = if next_old == 0 && next_new == 0 {
-                    PatchParseState::Header {
+                if next_old == 0 && next_new == 0 {
+                    PatchParseState::AfterHunk {
                         allow_trailing_no_newline: true,
                     }
                 } else {
@@ -49,137 +64,93 @@ pub(super) fn extract_and_validate_patch_paths(
                         old_rem: next_old,
                         new_rem: next_new,
                     }
-                };
-                continue;
+                }
             }
             PatchParseState::InBinaryPatchExpectMethod { stanzas_seen } => {
                 validate_binary_patch_method(line)?;
-                state = PatchParseState::InBinaryPatchData {
+                PatchParseState::InBinaryPatchData {
                     stanzas_seen: stanzas_seen.saturating_add(1),
-                };
-                continue;
+                }
             }
             PatchParseState::InBinaryPatchData { stanzas_seen } => {
                 if line.is_empty() {
-                    state = if stanzas_seen < 2 {
+                    if stanzas_seen < 2 {
                         PatchParseState::InBinaryPatchAfterStanza { stanzas_seen }
                     } else {
-                        PatchParseState::Header {
-                            allow_trailing_no_newline: false,
-                        }
-                    };
+                        PatchParseState::ExpectDiffGit
+                    }
                 } else {
                     validate_git_base85_line(line)?;
+                    PatchParseState::InBinaryPatchData { stanzas_seen }
                 }
-                continue;
             }
             PatchParseState::InBinaryPatchAfterStanza { stanzas_seen } => {
                 if is_binary_patch_method_line(line) {
                     validate_binary_patch_method(line)?;
-                    state = PatchParseState::InBinaryPatchData {
+                    PatchParseState::InBinaryPatchData {
                         stanzas_seen: stanzas_seen.saturating_add(1),
-                    };
-                    continue;
+                    }
+                } else if line.is_empty() {
+                    PatchParseState::ExpectDiffGit
+                } else if let Some(rest) = line.strip_prefix("diff --git ") {
+                    saw_header = true;
+                    start_diff_git_section(rest, &mut paths)?
+                } else {
+                    reject_combined_or_unexpected(
+                        line,
+                        "unexpected line after `GIT binary patch`; new sections require a `diff --git` header",
+                    )?
                 }
-                state = PatchParseState::Header {
-                    allow_trailing_no_newline: false,
-                };
             }
-            PatchParseState::Header {
+            PatchParseState::ExpectDiffGit => {
+                if line.is_empty() {
+                    PatchParseState::ExpectDiffGit
+                } else if let Some(rest) = line.strip_prefix("diff --git ") {
+                    saw_header = true;
+                    start_diff_git_section(rest, &mut paths)?
+                } else {
+                    reject_combined_or_unexpected(
+                        line,
+                        "patch sections must begin with a `diff --git` header",
+                    )?
+                }
+            }
+            PatchParseState::AfterHunk {
                 allow_trailing_no_newline,
             } => {
                 if allow_trailing_no_newline && line.starts_with('\\') {
-                    state = PatchParseState::Header {
+                    PatchParseState::AfterHunk {
                         allow_trailing_no_newline: false,
-                    };
-                    continue;
+                    }
+                } else if line.is_empty() {
+                    PatchParseState::ExpectDiffGit
+                } else if line.starts_with("@@") {
+                    parse_hunk_transition(line)?
+                } else if let Some(rest) = line.strip_prefix("diff --git ") {
+                    saw_header = true;
+                    start_diff_git_section(rest, &mut paths)?
+                } else {
+                    reject_combined_or_unexpected(
+                        line,
+                        "unexpected line after unified diff hunk; new sections require a `diff --git` header",
+                    )?
                 }
-                state = PatchParseState::Header {
-                    allow_trailing_no_newline: false,
-                };
             }
-        }
-
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with("diff --cc ")
-            || line.starts_with("diff --combined ")
-            || line.starts_with("@@@")
-            || strip_keyword_ws(line, "mode").is_some()
-        {
-            return Err(WorktreeError::InvalidPatch {
-                reason: "combined diff headers are rejected".to_owned(),
-            });
-        }
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            saw_header = true;
-            let (left, right) = parse_diff_git_paths(rest)?;
-            insert_validated_path(&mut paths, &left)?;
-            insert_validated_path(&mut paths, &right)?;
-            continue;
-        }
-        if line == "GIT binary patch" {
-            if !saw_header {
-                return Err(WorktreeError::InvalidPatch {
-                    reason: "`GIT binary patch` appeared before any file header".to_owned(),
-                });
-            }
-            state = PatchParseState::InBinaryPatchExpectMethod { stanzas_seen: 0 };
-            continue;
-        }
-        if line.starts_with("@@") {
-            if !saw_header {
-                return Err(WorktreeError::InvalidPatch {
-                    reason: "hunk header appeared before any file header".to_owned(),
-                });
-            }
-            let (old_count, new_count) = parse_hunk_header_counts(line)?;
-            state = if old_count == 0 && new_count == 0 {
-                PatchParseState::Header {
-                    allow_trailing_no_newline: false,
+            PatchParseState::GitHeader(header) => {
+                if let Some(rest) = line.strip_prefix("diff --git ") {
+                    if header.saw_minus {
+                        return Err(WorktreeError::InvalidPatch {
+                            reason: "truncated diff header missing `+++` line or hunk body"
+                                .to_owned(),
+                        });
+                    }
+                    saw_header = true;
+                    start_diff_git_section(rest, &mut paths)?
+                } else {
+                    advance_git_header(header, line, allow_symlink_patches)?
                 }
-            } else {
-                PatchParseState::InHunk {
-                    old_rem: old_count,
-                    new_rem: new_count,
-                }
-            };
-            continue;
-        }
-        if let Some(mode_rest) = strip_keyword_ws(line, "new file mode")
-            .or_else(|| strip_keyword_ws(line, "deleted file mode"))
-            .or_else(|| strip_keyword_ws(line, "old mode"))
-            .or_else(|| strip_keyword_ws(line, "new mode"))
-        {
-            validate_patch_mode(mode_rest, allow_symlink_patches)?;
-            continue;
-        }
-        if let Some(index_rest) = strip_keyword_ws(line, "index") {
-            validate_index_header(index_rest, allow_symlink_patches)?;
-            continue;
-        }
-
-        if let Some(path_token) = line.strip_prefix("--- ") {
-            saw_header = true;
-            if let Some(stripped) = strip_diff_prefix(path_token, "a/")? {
-                insert_validated_path(&mut paths, &stripped)?;
             }
-        } else if let Some(path_token) = line.strip_prefix("+++ ") {
-            saw_header = true;
-            if let Some(stripped) = strip_diff_prefix(path_token, "b/")? {
-                insert_validated_path(&mut paths, &stripped)?;
-            }
-        } else if let Some(path_token) = line
-            .strip_prefix("rename from ")
-            .or_else(|| line.strip_prefix("rename to "))
-            .or_else(|| line.strip_prefix("copy from "))
-            .or_else(|| line.strip_prefix("copy to "))
-        {
-            saw_header = true;
-            let unquoted = unquote_git_path(path_token.trim_start())?;
-            insert_validated_path(&mut paths, &unquoted)?;
-        }
+        };
     }
 
     match state {
@@ -193,19 +164,215 @@ pub(super) fn extract_and_validate_patch_paths(
                 reason: "truncated `GIT binary patch` section".to_owned(),
             });
         }
-        PatchParseState::Header { .. }
+        PatchParseState::GitHeader(GitHeaderState {
+            saw_minus: true, ..
+        }) => {
+            return Err(WorktreeError::InvalidPatch {
+                reason: "truncated diff header missing `+++` line or hunk body".to_owned(),
+            });
+        }
+        PatchParseState::ExpectDiffGit
+        | PatchParseState::GitHeader(GitHeaderState {
+            saw_minus: false, ..
+        })
+        | PatchParseState::AfterHunk { .. }
         | PatchParseState::InBinaryPatchData { .. }
         | PatchParseState::InBinaryPatchAfterStanza { .. } => {}
     }
 
     if !saw_header || paths.is_empty() {
         return Err(WorktreeError::InvalidPatch {
-            reason: "non-empty patch contained no recognizable unified diff file headers"
+            reason: "non-empty patch contained no recognizable `diff --git` file headers"
                 .to_owned(),
         });
     }
 
     Ok(paths.into_iter().collect())
+}
+
+fn advance_git_header(
+    mut header: GitHeaderState,
+    line: &str,
+    allow_symlink_patches: bool,
+) -> Result<PatchParseState, WorktreeError> {
+    if is_combined_diff_header(line) {
+        return Err(WorktreeError::InvalidPatch {
+            reason: "combined diff headers are rejected".to_owned(),
+        });
+    }
+    if !header.saw_minus && !header.saw_plus {
+        if line == "GIT binary patch" {
+            return Ok(PatchParseState::InBinaryPatchExpectMethod { stanzas_seen: 0 });
+        }
+        if let Some(mode_rest) = strip_keyword_ws(line, "new file mode")
+            .or_else(|| strip_keyword_ws(line, "deleted file mode"))
+            .or_else(|| strip_keyword_ws(line, "old mode"))
+            .or_else(|| strip_keyword_ws(line, "new mode"))
+        {
+            validate_patch_mode(mode_rest, allow_symlink_patches)?;
+            return Ok(PatchParseState::GitHeader(header));
+        }
+        if let Some(index_rest) = strip_keyword_ws(line, "index") {
+            validate_index_header(index_rest, allow_symlink_patches)?;
+            return Ok(PatchParseState::GitHeader(header));
+        }
+        if let Some(sim_rest) = strip_keyword_ws(line, "similarity index")
+            .or_else(|| strip_keyword_ws(line, "dissimilarity index"))
+        {
+            validate_similarity_index(sim_rest)?;
+            return Ok(PatchParseState::GitHeader(header));
+        }
+        if let Some(path_token) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("copy from "))
+        {
+            let unquoted = unquote_git_path(path_token)?;
+            if unquoted != header.old_path {
+                return Err(WorktreeError::InvalidPatch {
+                    reason: format!(
+                        "source rename/copy path `{unquoted}` does not match `diff --git` path `{}`",
+                        header.old_path
+                    ),
+                });
+            }
+            return Ok(PatchParseState::GitHeader(header));
+        }
+        if let Some(path_token) = line
+            .strip_prefix("rename to ")
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            let unquoted = unquote_git_path(path_token)?;
+            if unquoted != header.new_path {
+                return Err(WorktreeError::InvalidPatch {
+                    reason: format!(
+                        "destination rename/copy path `{unquoted}` does not match `diff --git` path `{}`",
+                        header.new_path
+                    ),
+                });
+            }
+            return Ok(PatchParseState::GitHeader(header));
+        }
+        if let Some(path_token) = line.strip_prefix("--- ") {
+            let stripped = strip_diff_prefix(path_token, "a/")?;
+            if let Some(source_path) = &stripped {
+                if source_path != &header.old_path {
+                    return Err(WorktreeError::InvalidPatch {
+                        reason: format!(
+                            "`---` path `{source_path}` does not match `diff --git` source path `{}`",
+                            header.old_path
+                        ),
+                    });
+                }
+            }
+            header.saw_minus = true;
+            header.minus_is_dev_null = stripped.is_none();
+            return Ok(PatchParseState::GitHeader(header));
+        }
+        return Err(WorktreeError::InvalidPatch {
+            reason: "unexpected line inside `diff --git` header".to_owned(),
+        });
+    }
+    if header.saw_minus && !header.saw_plus {
+        let Some(path_token) = line.strip_prefix("+++ ") else {
+            return Err(WorktreeError::InvalidPatch {
+                reason: "expected `+++` header immediately after `---` header".to_owned(),
+            });
+        };
+        let stripped = strip_diff_prefix(path_token, "b/")?;
+        if let Some(dest_path) = &stripped {
+            if dest_path != &header.new_path {
+                return Err(WorktreeError::InvalidPatch {
+                    reason: format!(
+                        "`+++` path `{dest_path}` does not match `diff --git` destination path `{}`",
+                        header.new_path
+                    ),
+                });
+            }
+        } else if header.minus_is_dev_null {
+            return Err(WorktreeError::InvalidPatch {
+                reason: "patch header cannot map `/dev/null` to `/dev/null`".to_owned(),
+            });
+        }
+        header.saw_plus = true;
+        return Ok(PatchParseState::GitHeader(header));
+    }
+    if line.starts_with("@@") {
+        parse_hunk_transition(line)
+    } else {
+        Err(WorktreeError::InvalidPatch {
+            reason: "expected `@@` hunk header immediately after `+++` header".to_owned(),
+        })
+    }
+}
+
+fn start_diff_git_section(
+    rest: &str,
+    paths: &mut BTreeSet<RelativeResourcePath>,
+) -> Result<PatchParseState, WorktreeError> {
+    let (left, right) = parse_diff_git_paths(rest)?;
+    insert_validated_path(paths, &left)?;
+    insert_validated_path(paths, &right)?;
+    Ok(PatchParseState::GitHeader(GitHeaderState {
+        old_path: left,
+        new_path: right,
+        saw_minus: false,
+        minus_is_dev_null: false,
+        saw_plus: false,
+    }))
+}
+
+fn parse_hunk_transition(line: &str) -> Result<PatchParseState, WorktreeError> {
+    let (old_count, new_count) = parse_hunk_header_counts(line)?;
+    if old_count == 0 && new_count == 0 {
+        Ok(PatchParseState::AfterHunk {
+            allow_trailing_no_newline: false,
+        })
+    } else {
+        Ok(PatchParseState::InHunk {
+            old_rem: old_count,
+            new_rem: new_count,
+        })
+    }
+}
+
+fn is_combined_diff_header(line: &str) -> bool {
+    line.starts_with("diff --cc ")
+        || line.starts_with("diff --combined ")
+        || line.starts_with("@@@")
+        || strip_keyword_ws(line, "mode").is_some()
+}
+
+fn reject_combined_or_unexpected(
+    line: &str,
+    default_reason: &str,
+) -> Result<PatchParseState, WorktreeError> {
+    if is_combined_diff_header(line) {
+        Err(WorktreeError::InvalidPatch {
+            reason: "combined diff headers are rejected".to_owned(),
+        })
+    } else {
+        Err(WorktreeError::InvalidPatch {
+            reason: default_reason.to_owned(),
+        })
+    }
+}
+
+fn validate_similarity_index(rest: &str) -> Result<(), WorktreeError> {
+    let trimmed = rest.trim();
+    let Some(pct) = trimmed.strip_suffix('%') else {
+        return Err(WorktreeError::InvalidPatch {
+            reason: format!("malformed similarity index `{trimmed}`"),
+        });
+    };
+    let value: u8 = pct.parse().map_err(|_| WorktreeError::InvalidPatch {
+        reason: format!("invalid similarity percentage `{trimmed}`"),
+    })?;
+    if value > 100 {
+        return Err(WorktreeError::InvalidPatch {
+            reason: format!("out-of-range similarity percentage `{trimmed}`"),
+        });
+    }
+    Ok(())
 }
 
 fn strip_keyword_ws<'a>(line: &'a str, keyword: &str) -> Option<&'a str> {
@@ -244,9 +411,18 @@ fn validate_index_header(rest: &str, allow_symlink_patches: bool) -> Result<(), 
             reason: "malformed `index` header missing object range".to_owned(),
         });
     };
-    if !range.contains("..") {
+    let Some((old_oid, new_oid)) = range.split_once("..") else {
         return Err(WorktreeError::InvalidPatch {
             reason: "malformed `index` header range".to_owned(),
+        });
+    };
+    if old_oid.is_empty()
+        || new_oid.is_empty()
+        || !old_oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+        || !new_oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(WorktreeError::InvalidPatch {
+            reason: "malformed `index` header object IDs".to_owned(),
         });
     }
     if let Some(mode_token) = parts.next() {
@@ -447,160 +623,6 @@ fn insert_validated_path(
     Ok(())
 }
 
-fn strip_diff_prefix(
-    raw_token: &str,
-    expected_prefix: &str,
-) -> Result<Option<String>, WorktreeError> {
-    // Strip optional trailing tab timestamp on non-git unified diffs without stripping trailing
-    // spaces from the filename itself (which `git apply` preserves verbatim).
-    let token = raw_token
-        .split('\t')
-        .next()
-        .unwrap_or(raw_token)
-        .trim_start();
-    if token == "/dev/null" {
-        return Ok(None);
-    }
-    let unquoted = unquote_git_path(token)?;
-    let stripped =
-        unquoted
-            .strip_prefix(expected_prefix)
-            .ok_or_else(|| WorktreeError::InvalidPatch {
-                reason: format!(
-                    "diff header path `{unquoted}` missing required `{expected_prefix}` prefix"
-                ),
-            })?;
-    Ok(Some(stripped.to_owned()))
-}
-
-fn parse_diff_git_paths(rest: &str) -> Result<(String, String), WorktreeError> {
-    let (first_raw, remainder) = split_next_git_path_token(rest)?;
-    let (second_raw, trailing) = split_next_git_path_token(remainder)?;
-    if !trailing.trim().is_empty() {
-        return Err(WorktreeError::InvalidPatch {
-            reason: "malformed `diff --git` header with extra trailing tokens".to_owned(),
-        });
-    }
-    let first = unquote_git_path(first_raw)?;
-    let second = unquote_git_path(second_raw)?;
-    let left = first
-        .strip_prefix("a/")
-        .ok_or_else(|| WorktreeError::InvalidPatch {
-            reason: format!("`diff --git` source path `{first}` missing `a/` prefix"),
-        })?
-        .to_owned();
-    let right = second
-        .strip_prefix("b/")
-        .ok_or_else(|| WorktreeError::InvalidPatch {
-            reason: format!("`diff --git` destination path `{second}` missing `b/` prefix"),
-        })?
-        .to_owned();
-    Ok((left, right))
-}
-
-fn split_next_git_path_token(input: &str) -> Result<(&str, &str), WorktreeError> {
-    let trimmed = input.trim_start();
-    if trimmed.is_empty() {
-        return Err(WorktreeError::InvalidPatch {
-            reason: "unexpected end of `diff --git` header".to_owned(),
-        });
-    }
-    if trimmed.starts_with('"') {
-        let mut escaped = false;
-        for (idx, ch) in trimmed.char_indices().skip(1) {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                let end = idx
-                    .checked_add(1)
-                    .ok_or(WorktreeError::ArithmeticOverflow {
-                        context: "quoted path end index",
-                    })?;
-                let token = trimmed
-                    .get(..end)
-                    .ok_or_else(|| WorktreeError::InvalidPatch {
-                        reason: "invalid quoted path boundary".to_owned(),
-                    })?;
-                let rest = trimmed.get(end..).unwrap_or("");
-                return Ok((token, rest));
-            }
-        }
-        return Err(WorktreeError::InvalidPatch {
-            reason: "unterminated quoted path in `diff --git` header".to_owned(),
-        });
-    }
-    if let Some(space_idx) = trimmed.find(" b/") {
-        let token = trimmed.get(..space_idx).unwrap_or(trimmed);
-        let rest = trimmed.get(space_idx..).unwrap_or("");
-        Ok((token, rest))
-    } else if let Some(space_idx) = trimmed.find(" \"b/") {
-        let token = trimmed.get(..space_idx).unwrap_or(trimmed);
-        let rest = trimmed.get(space_idx..).unwrap_or("");
-        Ok((token, rest))
-    } else {
-        Ok((trimmed, ""))
-    }
-}
-
-fn unquote_git_path(token: &str) -> Result<String, WorktreeError> {
-    if !token.starts_with('"') {
-        return Ok(token.to_owned());
-    }
-    let inner = token
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-        .ok_or_else(|| WorktreeError::InvalidPatch {
-            reason: "malformed quoted path in diff header".to_owned(),
-        })?;
-    let mut out = Vec::with_capacity(inner.len());
-    let mut bytes = inner.bytes();
-    while let Some(byte) = bytes.next() {
-        if byte != b'\\' {
-            out.push(byte);
-            continue;
-        }
-        match bytes.next() {
-            Some(b'"') => out.push(b'"'),
-            Some(b'\\') => out.push(b'\\'),
-            Some(first @ b'0'..=b'3') => {
-                let Some(second @ b'0'..=b'7') = bytes.next() else {
-                    return Err(WorktreeError::InvalidPatch {
-                        reason: "truncated or invalid octal escape in quoted patch path".to_owned(),
-                    });
-                };
-                let Some(third @ b'0'..=b'7') = bytes.next() else {
-                    return Err(WorktreeError::InvalidPatch {
-                        reason: "truncated or invalid octal escape in quoted patch path".to_owned(),
-                    });
-                };
-                let decoded = first
-                    .saturating_sub(b'0')
-                    .saturating_mul(64)
-                    .saturating_add(second.saturating_sub(b'0').saturating_mul(8))
-                    .saturating_add(third.saturating_sub(b'0'));
-                if decoded == 0 {
-                    return Err(WorktreeError::InvalidPatch {
-                        reason: "quoted patch path must not encode NUL byte".to_owned(),
-                    });
-                }
-                out.push(decoded);
-            }
-            _ => {
-                return Err(WorktreeError::InvalidPatch {
-                    reason: "unsupported escape sequence in quoted patch path".to_owned(),
-                });
-            }
-        }
-    }
-    String::from_utf8(out).map_err(|_| WorktreeError::InvalidPatch {
-        reason: "quoted patch path decoded to invalid UTF-8".to_owned(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,8 +686,8 @@ new file mode 120000
     }
 
     #[test]
-    fn detects_hunk_body_smuggling_and_rejects_prefix_mismatches() {
-        let smuggled_safe = "\
+    fn rejects_headerless_traditional_sections_and_mismatched_diff_headers() {
+        let headerless_after_hunk = "\
 diff --git a/a.txt b/a.txt
 --- a/a.txt
 +++ b/a.txt
@@ -677,7 +699,23 @@ diff --git a/a.txt b/a.txt
 @@ -0,0 +1 @@
 +extra
 ";
-        let extracted = extract_and_validate_patch_paths(smuggled_safe, false).unwrap();
+        assert!(extract_and_validate_patch_paths(headerless_after_hunk, false).is_err());
+
+        let valid_multi_git = "\
+diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1 +1 @@
+-hello
++world
+diff --git a/SMUGGLED.txt b/SMUGGLED.txt
+new file mode 100644
+--- /dev/null
++++ b/SMUGGLED.txt
+@@ -0,0 +1 @@
++extra
+";
+        let extracted = extract_and_validate_patch_paths(valid_multi_git, false).unwrap();
         let names: Vec<&str> = extracted.iter().map(RelativeResourcePath::as_str).collect();
         assert_eq!(names, vec!["SMUGGLED.txt", "a.txt"]);
 
@@ -697,18 +735,21 @@ diff --git a/a.txt b/a.txt
 ";
         assert!(extract_and_validate_patch_paths(smuggled_after_no_nl, false).is_err());
 
-        for bad_prefix in [
+        for bad_patch in [
             "--- /dev/null\n+++ x/secret.txt\n@@ -0,0 +1 @@\n+hi\n",
-            "--- /dev/null\n+++ secret.txt\n@@ -0,0 +1 @@\n+hi\n",
-            "--- /dev/null\n+++ /secret.txt\n@@ -0,0 +1 @@\n+hi\n",
-            "--- /dev/null\n+++ ./secret.txt\n@@ -0,0 +1 @@\n+hi\n",
-            "--- /dev/null\n+++ b//secret.txt\n@@ -0,0 +1 @@\n+hi\n",
-            "--- /dev/null\n+++ b/trail.txt   \n@@ -0,0 +1 @@\n+hi\n",
-            "--- x/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n",
+            "--- /dev/null\n+++ b/README.md 2026-01-01\n@@ -0,0 +1 @@\n+hi\n",
+            "--- /dev/null\n+++ b/NUL 2026-01-01\n@@ -0,0 +1 @@\n+hi\n",
+            "--- /dev/null\n+++ b/.g\u{200d}it 2026-01-01\n@@ -0,0 +1 @@\n+hi\n",
+            "--- a/ext-link 2026-01-01\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n",
+            "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/other.txt\n@@ -1 +1 @@\n-a\n+b\n",
+            "diff --git a/a.txt b/a.txt\n--- a/a.txt 2026-01-01\n+++ b/a.txt 2026-01-01\n@@ -1 +1 @@\n-a\n+b\n",
+            "diff --git a/a.txt b/a.txt\n\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n",
+            "diff --git a/a.txt b/a.txt\nrandom line\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-a\n+b\n",
+            "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt   \n@@ -1 +1 @@\n-a\n+b\n",
         ] {
             assert!(
-                extract_and_validate_patch_paths(bad_prefix, false).is_err(),
-                "non-standard prefix accepted: `{bad_prefix}`"
+                extract_and_validate_patch_paths(bad_patch, false).is_err(),
+                "hostile or mismatched patch accepted: `{bad_patch}`"
             );
         }
     }

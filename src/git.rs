@@ -46,9 +46,10 @@ pub const DEFAULT_MAX_GIT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const GIT_PROGRAM_NAME: &str = if cfg!(windows) { "git.exe" } else { "git" };
 
 /// Safe Git `-c` overrides placed before the subcommand so hostile `.git/config` cannot run hooks,
-/// filesystem monitors, external diff programs, background GC, or GPG pinentry, and so non-ASCII
-/// paths and `a/`/`b/` diff prefixes remain deterministic across repositories.
-const SAFE_GIT_CONFIG_ARGS: [&str; 28] = [
+/// filesystem monitors, external diff programs, background GC, or GPG pinentry, host global
+/// excludes/attributes files cannot leak in, and non-ASCII paths and `a/`/`b/` diff prefixes
+/// remain deterministic across repositories.
+const SAFE_GIT_CONFIG_ARGS: [&str; 32] = [
     "-c",
     "core.fsmonitor=false",
     "-c",
@@ -58,6 +59,10 @@ const SAFE_GIT_CONFIG_ARGS: [&str; 28] = [
     } else {
         "core.hooksPath=/dev/null"
     },
+    "-c",
+    "core.excludesFile=",
+    "-c",
+    "core.attributesFile=",
     "-c",
     "core.quotePath=false",
     "-c",
@@ -363,7 +368,8 @@ impl GitRunner {
     }
 
     /// Fail closed if the repository's local or worktree Git configuration defines executable
-    /// `filter.*` or `merge.*.driver` programs (OMS precedent: `oms-admin::git_status`).
+    /// `filter.*` or `merge.*.driver` programs, or overrides `core.worktree` to redirect Git
+    /// operations outside the repository directory.
     pub(crate) async fn ensure_no_unsafe_repo_config(
         &self,
         dir: &Path,
@@ -379,7 +385,7 @@ impl GitRunner {
                     "--null",
                     "--name-only",
                     "--get-regexp",
-                    r"^(filter\.|merge\..+\.driver$)",
+                    r"^(filter\.|merge\..+\.driver$|core\.worktree$)",
                 ]),
                 &[],
                 None,
@@ -404,7 +410,7 @@ impl GitRunner {
                             path: dir.to_path_buf(),
                             reason: format!(
                                 "repository defines `{key_str}` in `{scope_str}` config scope; \
-                                 repo-defined filters and merge drivers are blocked"
+                                 repo-defined filters, merge drivers, and core.worktree overrides are blocked"
                             ),
                         });
                     }
@@ -416,7 +422,7 @@ impl GitRunner {
                 Err(WorktreeError::UnsafeGitConfig {
                     path: dir.to_path_buf(),
                     reason: if stderr.is_empty() {
-                        "failed to inspect repository git config for unsafe filters".to_owned()
+                        "failed to inspect repository git config for unsafe settings".to_owned()
                     } else {
                         format!("failed to inspect repository git config: {stderr}")
                     },
@@ -451,6 +457,10 @@ impl GitRunner {
             });
         }
 
+        // Inspect repository config from `dir` BEFORE resolving `--show-toplevel`, because a
+        // hostile `core.worktree` override would otherwise point `--show-toplevel` outside `dir`.
+        self.ensure_no_unsafe_repo_config(dir).await?;
+
         let toplevel = self
             .run_checked(
                 dir,
@@ -469,8 +479,21 @@ impl GitRunner {
         }
         let repo_root =
             canonicalize(Path::new(&raw_root)).unwrap_or_else(|_| PathBuf::from(&raw_root));
+        let canonical_dir = canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if !canonical_dir.starts_with(&repo_root) {
+            return Err(WorktreeError::UnsafeGitConfig {
+                path: dir.to_path_buf(),
+                reason: format!(
+                    "resolved repository root `{}` does not contain `{}`",
+                    repo_root.display(),
+                    canonical_dir.display()
+                ),
+            });
+        }
 
-        self.ensure_no_unsafe_repo_config(&repo_root).await?;
+        if repo_root != canonical_dir {
+            self.ensure_no_unsafe_repo_config(&repo_root).await?;
+        }
 
         let common_out = self
             .run_checked(
@@ -643,6 +666,40 @@ impl GitRunner {
         Ok(parse_worktree_porcelain(&text))
     }
 
+    /// List paths relative to `dir` that are tracked in the Git index yet match `.gitignore` /
+    /// standard exclude rules, so `ReflinkCopy` baseline snapshots can preserve them.
+    pub(crate) async fn tracked_ignored_files(
+        &self,
+        dir: &Path,
+    ) -> Result<Vec<String>, WorktreeError> {
+        let output = self
+            .run_checked(
+                dir,
+                "ls-files",
+                &os_args(&[
+                    "ls-files",
+                    "--cached",
+                    "--ignored",
+                    "--exclude-standard",
+                    "-z",
+                ]),
+                &[],
+                None,
+                None,
+            )
+            .await?;
+        let mut paths = Vec::new();
+        for entry in output.stdout.split(|byte| *byte == 0) {
+            if entry.is_empty() {
+                continue;
+            }
+            if let Ok(text) = std::str::from_utf8(entry) {
+                paths.push(text.to_owned());
+            }
+        }
+        Ok(paths)
+    }
+
     /// Read porcelain status (`--porcelain=v1 -z --untracked-files=all`) for `dir`.
     pub(crate) async fn status_porcelain(
         &self,
@@ -719,5 +776,135 @@ pub(crate) fn ensure_success(
             exit_code: output.exit_code,
             stderr,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, process::Command};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn git_runner_suppresses_host_xdg_and_home_excludes_and_attributes_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let xdg_dir = tmp.path().join("xdg");
+        let home_dir = tmp.path().join("home");
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(xdg_dir.join("git")).unwrap();
+        fs::create_dir_all(home_dir.join(".config").join("git")).unwrap();
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        fs::write(xdg_dir.join("git").join("ignore"), "*.txt\n").unwrap();
+        fs::write(
+            home_dir.join(".config").join("git").join("ignore"),
+            "*.txt\n",
+        )
+        .unwrap();
+        fs::write(
+            xdg_dir.join("git").join("attributes"),
+            "*.md diff=hostile\n",
+        )
+        .unwrap();
+        fs::write(
+            home_dir.join(".config").join("git").join("attributes"),
+            "*.md diff=hostile\n",
+        )
+        .unwrap();
+
+        let git_config_global = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let init_status = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", git_config_global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["init", "--quiet"])
+            .status()
+            .unwrap();
+        assert!(init_status.success());
+
+        fs::write(repo_dir.join("notes.txt"), "must not be ignored\n").unwrap();
+        fs::write(repo_dir.join("README.md"), "# demo\n").unwrap();
+
+        // Positive control: without `-c core.excludesFile=` / `-c core.attributesFile=`,
+        // `GIT_CONFIG_GLOBAL=/dev/null` alone still leaks `$XDG_CONFIG_HOME/git/{ignore,attributes}`.
+        let raw_status = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", git_config_global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &home_dir)
+            .env("XDG_CONFIG_HOME", &xdg_dir)
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["status", "--porcelain=v1", "--untracked-files=all"])
+            .output()
+            .unwrap();
+        assert!(raw_status.status.success());
+        let raw_status_text = String::from_utf8_lossy(&raw_status.stdout);
+        assert!(
+            !raw_status_text.contains("notes.txt"),
+            "expected host XDG ignore fixture to hide notes.txt without override: {raw_status_text}"
+        );
+
+        let raw_attr = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", git_config_global)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &home_dir)
+            .env("XDG_CONFIG_HOME", &xdg_dir)
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(["check-attr", "diff", "README.md"])
+            .output()
+            .unwrap();
+        assert!(raw_attr.status.success());
+        assert!(
+            String::from_utf8_lossy(&raw_attr.stdout).contains("hostile"),
+            "expected host XDG attributes fixture to apply without override"
+        );
+
+        // `GitRunner` with `SAFE_GIT_CONFIG_ARGS` must completely suppress both files.
+        let runner =
+            GitRunner::discover(None, &[], DEFAULT_GIT_TIMEOUT, DEFAULT_MAX_GIT_OUTPUT_BYTES)
+                .unwrap();
+        let leaked_env = vec![
+            ("HOME".to_owned(), home_dir.to_string_lossy().into_owned()),
+            (
+                "XDG_CONFIG_HOME".to_owned(),
+                xdg_dir.to_string_lossy().into_owned(),
+            ),
+        ];
+
+        let isolated_status = runner
+            .run_checked(
+                &repo_dir,
+                "status",
+                &os_args(&["status", "--porcelain=v1", "--untracked-files=all"]),
+                &leaked_env,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let status_text = String::from_utf8_lossy(&isolated_status.stdout);
+        assert!(
+            status_text.contains("notes.txt"),
+            "host excludes leaked into GitRunner status: {status_text}"
+        );
+
+        let isolated_attr = runner
+            .run_checked(
+                &repo_dir,
+                "check-attr",
+                &os_args(&["check-attr", "diff", "README.md"]),
+                &leaked_env,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let attr_text = String::from_utf8_lossy(&isolated_attr.stdout);
+        assert!(
+            attr_text.contains("unspecified"),
+            "host attributes leaked into GitRunner check-attr: {attr_text}"
+        );
     }
 }

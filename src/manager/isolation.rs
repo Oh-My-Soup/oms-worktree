@@ -62,7 +62,11 @@ impl WorktreeManager {
                 }
                 EffectiveIsolation::Git(repo)
             }
-            WorktreeStrategy::ReflinkCopy => EffectiveIsolation::Reflink(repo_probe.ok()),
+            WorktreeStrategy::ReflinkCopy => match repo_probe {
+                Ok(repo) => EffectiveIsolation::Reflink(Some(repo)),
+                Err(WorktreeError::NotAGitRepository { .. }) => EffectiveIsolation::Reflink(None),
+                Err(other) => return Err(other),
+            },
             WorktreeStrategy::Auto => match repo_probe {
                 Ok(repo) if repo.head_commit.is_some() => EffectiveIsolation::Git(repo),
                 Ok(repo) => EffectiveIsolation::Reflink(Some(repo)),
@@ -106,6 +110,8 @@ impl WorktreeManager {
                     git_dir,
                     &workspace.workspace_path,
                     &self.temp_index_dir(),
+                    Some(&workspace.baseline_tree),
+                    &[],
                 )
                 .await?;
             if current_tree == workspace.baseline_tree {
@@ -379,6 +385,9 @@ impl WorktreeManager {
             operation: "canonicalize patch target_dir",
             source,
         })?;
+        let lock = self.repo_lock(&canonical_target);
+        let _guard = lock.lock().await;
+
         let target_boundary = WorkspaceBoundary::new(&canonical_target)?;
         let touched_files = validate_patch_for_target(
             patch,
@@ -395,9 +404,6 @@ impl WorktreeManager {
                 dry_run_checked: false,
             });
         }
-
-        let lock = self.repo_lock(&canonical_target);
-        let _guard = lock.lock().await;
 
         let target_is_git = canonical_target.join(".git").exists();
         let normalized = ensure_trailing_newline(&patch.patch_text);
@@ -479,6 +485,9 @@ impl WorktreeManager {
         {
             let lock = self.repo_lock(&workspace.source_dir);
             let _guard = lock.lock().await;
+            self.git
+                .ensure_no_unsafe_repo_config(&workspace.source_dir)
+                .await?;
             let _rm = self
                 .git
                 .run_in_dir(
@@ -704,12 +713,26 @@ impl WorktreeManager {
             return Err(err);
         }
 
+        let tracked_ignored = if maybe_repo.is_some() {
+            match self.git.tracked_ignored_files(&canonical_source).await {
+                Ok(paths) => paths,
+                Err(err) => {
+                    let _cleanup = remove_dir_confined(&base_dir, &self.boundary);
+                    return Err(err);
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
         let baseline_tree = match self
             .git
             .snapshot_tree_with_external_git_dir(
                 &baseline_git_dir,
                 &workspace_dir,
                 &self.temp_index_dir(),
+                None,
+                &tracked_ignored,
             )
             .await
         {

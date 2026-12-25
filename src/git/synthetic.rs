@@ -4,11 +4,12 @@
 use std::{
     env,
     ffi::OsString,
+    fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use super::{GitOutput, GitRunOptions, GitRunner, ensure_success, os_args};
+use super::{GitOutput, GitRunOptions, GitRunner, SAFE_GIT_CONFIG_ARGS, ensure_success, os_args};
 use crate::{error::WorktreeError, types::CommitSha};
 
 /// Monotonic sequence counter to disambiguate temporary `GIT_INDEX_FILE` paths (`CS-21`).
@@ -41,7 +42,12 @@ impl GitRunner {
         &self,
         git_dir: &Path,
     ) -> Result<(), WorktreeError> {
-        let mut args = os_args(&["init", "--bare", "--quiet"]);
+        let mut args: Vec<OsString> =
+            Vec::with_capacity(SAFE_GIT_CONFIG_ARGS.len().saturating_add(4));
+        for setting in SAFE_GIT_CONFIG_ARGS {
+            args.push(OsString::from(setting));
+        }
+        args.extend(os_args(&["init", "--bare", "--quiet"]));
         args.push(git_dir.as_os_str().to_os_string());
         let output = self.run_raw("init", &args, &[], None, None).await?;
         ensure_success("init", output)?;
@@ -104,11 +110,18 @@ impl GitRunner {
 
     /// Snapshot `work_tree` into a tree OID inside an external private `git_dir` (for `ReflinkCopy`
     /// sandboxes without `.git` inside the workspace).
+    ///
+    /// When `seed_tree` is `Some`, initializes the temporary index with `git read-tree <seed_tree>`
+    /// so tracked-but-gitignored files recorded in the baseline stay tracked across subsequent
+    /// edits and deletions. When `force_add_paths` is non-empty (at initial baseline capture from a
+    /// Git source), force-stages any listed paths that exist inside `work_tree`.
     pub(crate) async fn snapshot_tree_with_external_git_dir(
         &self,
         git_dir: &Path,
         work_tree: &Path,
         temp_dir: &Path,
+        seed_tree: Option<&CommitSha>,
+        force_add_paths: &[String],
     ) -> Result<CommitSha, WorktreeError> {
         let temp_index = next_temp_index_path(temp_dir);
         let index_env = vec![(
@@ -121,6 +134,18 @@ impl GitRunner {
                 stdin_bytes: None,
                 max_output_bytes: None,
             };
+            if let Some(baseline) = seed_tree {
+                let read_out = self
+                    .run_with_git_dir(
+                        git_dir,
+                        Some(work_tree),
+                        "read-tree",
+                        &os_args(&["read-tree", baseline.as_str()]),
+                        opts.clone(),
+                    )
+                    .await?;
+                ensure_success("read-tree", read_out)?;
+            }
             let add_out = self
                 .run_with_git_dir(
                     git_dir,
@@ -131,6 +156,33 @@ impl GitRunner {
                 )
                 .await?;
             ensure_success("add", add_out)?;
+
+            let mut force_stdin = Vec::new();
+            for rel in force_add_paths {
+                if fs::symlink_metadata(work_tree.join(rel)).is_ok() {
+                    force_stdin.extend_from_slice(rel.as_bytes());
+                    force_stdin.push(0);
+                }
+            }
+            if !force_stdin.is_empty() {
+                let mut literal_env = index_env.clone();
+                literal_env.push(("GIT_LITERAL_PATHSPECS".to_owned(), "1".to_owned()));
+                let force_out = self
+                    .run_with_git_dir(
+                        git_dir,
+                        Some(work_tree),
+                        "add",
+                        &os_args(&["add", "-f", "--pathspec-from-file=-", "--pathspec-file-nul"]),
+                        GitRunOptions {
+                            extra_env: &literal_env,
+                            stdin_bytes: Some(&force_stdin),
+                            max_output_bytes: None,
+                        },
+                    )
+                    .await?;
+                ensure_success("add", force_out)?;
+            }
+
             let tree_out = self
                 .run_with_git_dir(
                     git_dir,
@@ -392,7 +444,7 @@ fn next_temp_index_path(temp_dir: &Path) -> PathBuf {
 }
 
 fn remove_temp_file_best_effort(path: &Path) {
-    if std::fs::remove_file(path).is_err() {
+    if fs::remove_file(path).is_err() {
         // Temp index may never have been created if an earlier git step failed.
     }
 }

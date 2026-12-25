@@ -3,17 +3,21 @@
 //! Before any captured patch is passed to `git apply --check` or `git apply`, this module:
 //! 1. Verifies the patch byte size against explicit limits (`CS-37`).
 //! 2. Recomputes and checks the SHA-256 [`ContentDigest`] (`CS-34` fail closed on tampering).
-//! 3. Rejects raw NUL bytes and octal symlink-mode (`(mode & 0o170000) == 0o120000`) hunks unless
-//!    explicitly allowed.
-//! 4. Strictly tracks hunk line counts and binary patch stanzas, and parses every file path
-//!    referenced by `diff --git`, `---`, `+++`, `rename from/to`, and `copy from/to`, verifying
-//!    that every path uses canonical `a/`/`b/` prefixes, is a portable [`RelativeResourcePath`],
+//! 3. Rejects raw NUL bytes, octal symlink-mode (`(mode & 0o170000) == 0o120000`) hunks, and
+//!    existing symlinks along target paths unless explicitly allowed.
+//! 4. Strictly tracks hunk line counts and binary patch stanzas, requires `diff --git` file
+//!    headers, verifies `---`/`+++`/`rename`/`copy` paths match the active `diff --git` header,
+//!    verifies every path uses canonical `a/`/`b/` prefixes, is a portable [`RelativeResourcePath`],
 //!    never touches `.git` metadata (including `GIT~1` short-name aliases), and resolves strictly
 //!    within the target [`WorkspaceBoundary`].
 
+mod paths;
 mod validate;
 
-use std::path::{Path, PathBuf};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use oms_contracts::{ContentDigest, RelativeResourcePath};
 use oms_platform_fs_safe::WorkspaceBoundary;
@@ -282,9 +286,50 @@ pub(crate) fn validate_patch_for_target(
     let validated_paths =
         extract_and_validate_patch_paths(&patch.patch_text, allow_symlink_patches)?;
     for rel in &validated_paths {
-        let _contained = target_boundary.resolve(Path::new(rel.as_str()))?;
+        let contained = target_boundary.resolve(Path::new(rel.as_str()))?;
+        if !allow_symlink_patches {
+            reject_existing_symlink_components(
+                target_boundary.as_path(),
+                &contained.relative,
+                rel.as_str(),
+            )?;
+        }
     }
     Ok(validated_paths)
+}
+
+/// Reject any existing symlink at the patch target path or any ancestor strictly below `root`.
+fn reject_existing_symlink_components(
+    root: &Path,
+    relative: &Path,
+    display_path: &str,
+) -> Result<(), WorktreeError> {
+    let mut cursor = root.to_path_buf();
+    for component in relative.components() {
+        cursor.push(component);
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(WorktreeError::InvalidPatch {
+                        reason: format!(
+                            "patch targets or traverses existing symlink `{display_path}` while symlink patches are disallowed"
+                        ),
+                    });
+                }
+                if !meta.is_dir() {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(source) => {
+                return Err(WorktreeError::Io {
+                    operation: "inspect patch target path for symlinks",
+                    source,
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -31,7 +31,7 @@ use std::{
 
 use oms_platform_fs_safe::{
     WorkspaceBoundary,
-    names::{is_git_dir_name, is_portable_name},
+    names::{is_git_dir_name, is_portable_name, may_be_same_name, name_key},
 };
 use oms_platform_user::canonicalize;
 use serde::{Deserialize, Serialize};
@@ -589,16 +589,26 @@ fn should_skip_name(name: &OsStr, limits: &CopyLimits) -> bool {
     limits
         .extra_excluded_names
         .iter()
-        .any(|excluded| excluded == text)
+        .any(|excluded| may_be_same_name(excluded, text))
 }
 
 fn is_dotenv_secret_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower == ".env" {
+    if may_be_same_name(name, ".env") {
         return true;
     }
-    if let Some(suffix) = lower.strip_prefix(".env.") {
-        return !matches!(suffix, "example" | "sample" | "template");
+    let stripped_windows = name
+        .split(':')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(['.', ' ']);
+    let key = name_key(stripped_windows);
+    if key == ".env" {
+        return true;
+    }
+    if key.starts_with(".env.") {
+        // Keep the safe template allowlist strictly literal so alternate case, Unicode
+        // normalization, or HFS+ invisible-character spellings cannot widen it.
+        return !matches!(name, ".env.example" | ".env.sample" | ".env.template");
     }
     false
 }
@@ -692,8 +702,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn skips_dotenv_secrets_while_preserving_example_templates() {
+    fn skips_dotenv_and_extra_excluded_aliases_while_preserving_exact_example_templates() {
         assert!(is_dotenv_secret_name(".env"));
+        assert!(is_dotenv_secret_name(".e\u{200d}nv"));
+        assert!(is_dotenv_secret_name(".e\u{200c}nv"));
+        assert!(is_dotenv_secret_name(".\u{feff}env"));
+        assert!(is_dotenv_secret_name(".e\u{200d}nv.local"));
+        assert!(is_dotenv_secret_name(".e\u{200d}nv.example"));
         assert!(is_dotenv_secret_name(".env.local"));
         assert!(is_dotenv_secret_name(".env.production"));
         assert!(is_dotenv_secret_name(".ENV.SECRET"));
@@ -701,5 +716,14 @@ mod tests {
         assert!(!is_dotenv_secret_name(".env.sample"));
         assert!(!is_dotenv_secret_name(".env.template"));
         assert!(!is_dotenv_secret_name("env.txt"));
+
+        let limits = CopyLimits {
+            extra_excluded_names: vec!["secrets".to_owned(), "caf\u{e9}".to_owned()],
+            ..CopyLimits::default()
+        };
+        assert!(should_skip_name(OsStr::new("SECRETS"), &limits));
+        assert!(should_skip_name(OsStr::new("sec\u{200d}rets"), &limits));
+        assert!(should_skip_name(OsStr::new("CAFE\u{301}"), &limits));
+        assert!(!should_skip_name(OsStr::new("public"), &limits));
     }
 }
