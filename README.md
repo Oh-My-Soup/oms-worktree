@@ -1,5 +1,40 @@
 # oms-worktree
 
-Managed Git worktree and CoW/reflink workspace isolation engine for OMS.
+Opt-in managed Git worktree and CoW/reflink workspace isolation engine (`[P1-21]`) for [OMS](https://github.com/Oh-My-Soup/oms-next).
 
-Part of the [Oh-My-Soup (`oms-next`)](https://github.com/Oh-My-Soup/oms-next) ecosystem.
+## Capabilities
+
+- **Managed Git Worktree Lifecycle (`WorktreeManager`)**:
+  - `add`, `list`, `remove`, `clear`, and `status` strictly confined under a single `worktree_root` enforced by `oms-platform-fs-safe::WorkspaceBoundary`.
+  - Deterministic path disambiguation (`-2`, `-3`, ...), orphan classification (missing parent repository, malformed `.git` pointer, dead task-isolation owner PID/start-token, empty/stray dirs), live-sandbox protection during `clear`, and optional `keep_changes` carry-over.
+- **CoW / Reflink / Snapshot Workspace Isolation (`WorktreeStrategy`)**:
+  - `WorktreeStrategy::GitWorktree` — linked Git worktrees for non-bare repositories with commits.
+  - `WorktreeStrategy::ReflinkCopy` — bounded, symlink-safe copy-on-write / reflink / snapshot workspace copy (works for both non-git directories and Git repositories without modifying the parent repo's worktree list or refs), probing OS CoW support (`KernelReflink`) and transparently falling back to bounded portable data copy (`StandardCopy`) unless `require_reflink` is set.
+  - `WorktreeStrategy::Auto` — selects `GitWorktree` for non-bare Git checkouts with commits and automatically falls back to `ReflinkCopy` for non-git or unborn workspaces.
+- **Subagent `isolated: true` Runner Helpers**:
+  - `prepare_isolated_run` — writes a process ownership marker before materializing the sandbox and captures the exact starting baseline tree OID (including carried WIP so captured deltas contain only the subagent's own edits).
+  - `capture_patch` — captures tracked, staged, committed, added, and deleted edits as a SHA-256-verified unified diff (`CapturedPatch`) using a temporary `GIT_INDEX_FILE` (never mutating real Git indexes).
+  - `capture_branch` — synthesizes commits onto a validated branch (`refs/heads/<branch>`) in the target Git repository via temporary index + `git commit-tree` + atomic `git update-ref` without touching the target repo's working tree.
+  - `check_captured_patch` & `apply_captured_patch` — validates digest, byte limits, `.git` write protection, symlink-mode guards, and `WorkspaceBoundary` containment, then runs a mandatory `git apply --check` dry-run (with optional reverse idempotence detection) before applying under a per-repository async lock.
+- **Live Session `/wt` Switching State (`SessionWorktreeTracker` & `WorktreeCommand`)**:
+  - Instance-scoped session relocation between `primary_cwd` and session-owned worktrees (never mutates process-global `current_dir`), deterministic `wt/YYYYMMDD-HHMMSS` branch generation via `oms_sdk::Clock`, `/wt` command parsing, and fingerprint-guarded exit policies (`Keep`, `RemoveClean`, `Force`, `Prompt`).
+
+## RFC-0001 / RFC-0002 Security Model
+
+- **`#![forbid(unsafe_code)]`**: Pure safe Rust across every module (`CS-15`, `CS-64`).
+- **Flag-Injection & Traversal Defense**: Typed wrappers (`WorktreeId`, `WorktreeSlug`, `BranchName`, `GitRef`, `IsolationRunId`, `CommitSha`) fail closed on leading `-` (git flag injection), `..`, `\`, NUL/control bytes, and Windows reserved device names (`CS-27`, `CS-34`).
+- **Hostile-Repository Subprocess Isolation**: Every `git` invocation runs through `oms-confinement::spawn_clean_env` with a cleared environment (no ambient API keys or tokens), disabled repository hooks (`core.hooksPath=/dev/null` or `?:/none` on Windows), disabled `core.fsmonitor`, `GIT_ALLOW_PROTOCOL=none`, bounded timeouts and output limits (`CS-37`), and automatic credential redaction in error diagnostics (`CS-54`, `CS-55`, `R19`).
+- **Secret Hygiene in Snapshots**: `ReflinkCopy` excludes `.git` and `.env` / `.env.*` secret files (while keeping `.env.example`, `.env.sample`, `.env.template`) by default.
+- **Patch Injection Guards**: `apply_captured_patch` refuses tampered digests, absolute or `..` paths, writes targeting `.git` metadata (case-insensitively), and symlink-creating patches (`mode 120000`) by default before invoking `git apply --check`.
+
+## Development
+
+Requires Rust `1.100.1` with `oms-contracts` and `oms-platform` checked out alongside this repository.
+
+```bash
+cargo test --all-features
+```
+
+## License
+
+[MIT](LICENSE)
