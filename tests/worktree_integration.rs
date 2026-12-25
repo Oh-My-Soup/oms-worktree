@@ -23,10 +23,9 @@ use oms_worktree::{
     CapturedBranchOutcome, CapturedPatch, ClearWorktreesOptions, CopyLimits, GitRef,
     ISOLATION_OWNER_FILENAME, IsolatedRunRequest, IsolationOwnerRecord, IsolationRunId,
     ManagedWorktreeKind, MaterializedStrategy, PatchApplyStatus, PatchCheckOutcome,
-    RemoveWorktreeRequest, SessionSwitchRequest, SessionWorktreeTracker, SymlinkCopyPolicy,
-    WorktreeCheckoutMode, WorktreeCommand, WorktreeConfig, WorktreeError, WorktreeExitAction,
-    WorktreeExitPlanEntry, WorktreeExitPolicy, WorktreeId, WorktreeManager, WorktreeSlug,
-    WorktreeStrategy,
+    RemoveWorktreeRequest, SessionSwitchRequest, SessionWorktreeTracker, WorktreeCheckoutMode,
+    WorktreeCommand, WorktreeConfig, WorktreeError, WorktreeExitAction, WorktreeExitPlanEntry,
+    WorktreeExitPolicy, WorktreeId, WorktreeManager, WorktreeSlug, WorktreeStrategy,
 };
 use tempfile::TempDir;
 
@@ -698,6 +697,8 @@ async fn reflink_and_copy_fallback_isolation_works_for_non_git_and_git_workspace
 #[cfg(unix)]
 #[tokio::test]
 async fn snapshot_copy_rejects_escaping_symlinks_fail_closed() {
+    use oms_worktree::SymlinkCopyPolicy;
+
     let outer = TempDir::new().expect("outer temp dir");
     let source = outer.path().join("workspace");
     let secret_outside = outer.path().join("outside-secret.txt");
