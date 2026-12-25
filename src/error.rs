@@ -150,6 +150,26 @@ pub enum WorktreeError {
         stderr: String,
     },
 
+    /// Repository Git configuration defines executable filters or merge drivers (`CS-34`).
+    #[error("unsafe git repository configuration in {}: {reason}", path.display())]
+    UnsafeGitConfig {
+        /// Path of the repository with unsafe configuration.
+        path: PathBuf,
+        /// Description of the blocked repository-scoped config setting.
+        reason: String,
+    },
+
+    /// Managed worktree or snapshot sandbox has uncommitted changes and `force` was `false`.
+    #[error(
+        "worktree `{identifier}` has {changed_files} modified file(s); pass force=true to remove"
+    )]
+    DirtyWorktree {
+        /// Identifier of the dirty worktree or snapshot sandbox.
+        identifier: String,
+        /// Number of modified files detected relative to baseline.
+        changed_files: usize,
+    },
+
     /// Arithmetic overflow on a counter, byte total, or epoch (`CS-36`).
     #[error("arithmetic overflow while computing {context}")]
     ArithmeticOverflow {
@@ -231,40 +251,62 @@ fn redact_url_userinfo(input: &str) -> String {
 /// Redact bearer tokens, common API token prefixes, and sensitive `key=value` fragments.
 fn redact_secret_tokens(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut first_line = true;
-    for line in input.split('\n') {
-        if !first_line {
-            out.push('\n');
+    let mut prev_was_auth_scheme = false;
+    let mut chars = input.char_indices().peekable();
+
+    while let Some(&(start, ch)) = chars.peek() {
+        if ch.is_whitespace() {
+            let mut end = start;
+            let mut saw_newline = false;
+            while let Some(&(idx, ws)) = chars.peek() {
+                if !ws.is_whitespace() {
+                    break;
+                }
+                if ws == '\n' || ws == '\r' {
+                    saw_newline = true;
+                }
+                end = idx.saturating_add(ws.len_utf8());
+                let _consumed = chars.next();
+            }
+            if saw_newline {
+                prev_was_auth_scheme = false;
+            }
+            if let Some(ws_slice) = input.get(start..end) {
+                out.push_str(ws_slice);
+            }
+            continue;
         }
-        first_line = false;
 
-        let mut prev_was_bearer = false;
-        let mut first_word = true;
-        for word in line.split(' ') {
-            if !first_word {
-                out.push(' ');
+        let mut end = start;
+        while let Some(&(idx, non_ws)) = chars.peek() {
+            if non_ws.is_whitespace() {
+                break;
             }
-            first_word = false;
+            end = idx.saturating_add(non_ws.len_utf8());
+            let _consumed = chars.next();
+        }
+        let Some(word) = input.get(start..end) else {
+            continue;
+        };
 
-            if prev_was_bearer && !word.is_empty() {
-                out.push_str(REDACTED_PLACEHOLDER);
-                prev_was_bearer = false;
-                continue;
-            }
-            if word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic") {
-                out.push_str(word);
-                prev_was_bearer = true;
-                continue;
-            }
-            prev_was_bearer = false;
+        if prev_was_auth_scheme {
+            out.push_str(REDACTED_PLACEHOLDER);
+            prev_was_auth_scheme = false;
+            continue;
+        }
+        if word.eq_ignore_ascii_case("bearer") || word.eq_ignore_ascii_case("basic") {
+            out.push_str(word);
+            prev_was_auth_scheme = true;
+            continue;
+        }
+        prev_was_auth_scheme = false;
 
-            if looks_like_prefixed_secret(word) {
-                out.push_str(REDACTED_PLACEHOLDER);
-            } else if let Some(redacted_kv) = redact_sensitive_kv(word) {
-                out.push_str(&redacted_kv);
-            } else {
-                out.push_str(word);
-            }
+        if looks_like_prefixed_secret(word) {
+            out.push_str(REDACTED_PLACEHOLDER);
+        } else if let Some(redacted_kv) = redact_sensitive_kv(word) {
+            out.push_str(&redacted_kv);
+        } else {
+            out.push_str(word);
         }
     }
     out
@@ -345,6 +387,22 @@ mod tests {
         );
         assert!(redacted.contains("Bearer <redacted>"), "{redacted}");
         assert!(redacted.contains("api_key=<redacted>"), "{redacted}");
+    }
+
+    #[test]
+    fn redacts_tab_and_multi_whitespace_separated_bearer_and_basic_tokens() {
+        let raw = "Authorization:\tBearer\ttok_tab_secret_98765\n\
+                   Proxy-Authorization: Basic\tdXNlcjpwYXNzd29yZA==\r\n\
+                   Authorization: Bearer   tok_multi_space\n\
+                   Basic\nnext_line_not_secret";
+        let redacted = redact_sensitive_text(raw);
+        assert!(!redacted.contains("tok_tab_secret_98765"), "{redacted}");
+        assert!(!redacted.contains("dXNlcjpwYXNzd29yZA=="), "{redacted}");
+        assert!(!redacted.contains("tok_multi_space"), "{redacted}");
+        assert!(redacted.contains("Bearer\t<redacted>"), "{redacted}");
+        assert!(redacted.contains("Basic\t<redacted>"), "{redacted}");
+        assert!(redacted.contains("Bearer   <redacted>"), "{redacted}");
+        assert!(redacted.contains("next_line_not_secret"), "{redacted}");
     }
 
     #[test]

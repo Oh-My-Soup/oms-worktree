@@ -214,12 +214,24 @@ impl SessionWorktreeTracker {
 
         let created = manager.add(add_req).await?;
 
-        let (source_cleaned, source_clean_warning) =
-            if request.clean_source && request.keep_changes && source_cwd.join(".git").exists() {
+        let (source_cleaned, source_clean_warning) = if request.clean_source
+            && request.keep_changes
+            && source_cwd.join(".git").exists()
+        {
+            if matches!(created.strategy, MaterializedStrategy::GitWorktree { .. }) {
                 clean_source_checkout(manager, &source_cwd).await
             } else {
-                (false, None)
-            };
+                (
+                        false,
+                        Some(
+                            "skipped cleaning source checkout for snapshot copy to preserve excluded files (such as .env)"
+                                .to_owned(),
+                        ),
+                    )
+            }
+        } else {
+            (false, None)
+        };
 
         let (effective_branch, base_commit) = match &created.strategy {
             MaterializedStrategy::GitWorktree {
@@ -505,6 +517,9 @@ async fn clean_source_checkout(
 ) -> (bool, Option<String>) {
     let lock = manager.repo_lock(source_cwd);
     let _guard = lock.lock().await;
+    if let Err(err) = manager.git.ensure_no_unsafe_repo_config(source_cwd).await {
+        return (false, Some(sanitize_terminal_text(&err.to_string())));
+    }
     let reset = manager
         .git
         .run_in_dir(

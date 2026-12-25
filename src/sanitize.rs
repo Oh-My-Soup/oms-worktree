@@ -10,7 +10,7 @@
 use std::path::Path;
 
 use oms_contracts::RelativeResourcePath;
-use oms_platform_fs_safe::names::{is_portable_name, may_be_same_name};
+use oms_platform_fs_safe::names::{is_git_dir_name, is_portable_name, may_be_same_name};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -286,7 +286,7 @@ pub fn validate_patch_relative_path(raw: &str) -> Result<RelativeResourcePath, W
         reason: format!("unsafe patch path `{raw}`: {err}"),
     })?;
     for segment in relative.segments() {
-        if may_be_same_name(segment, ".git") {
+        if is_git_dir_name(segment) {
             return Err(WorktreeError::InvalidPatch {
                 reason: format!("patch must not modify `.git` metadata path `{raw}`"),
             });
@@ -424,7 +424,11 @@ mod tests {
             "src/../../escape.txt",
             ".git/config",
             ".GIT/hooks/post-checkout",
+            "GIT~1/config",
+            "git~12/hooks/post-checkout",
+            ".g\u{200d}it/config",
             "nested/.git/hooks/pre-commit",
+            "nested/GIT~1/config",
             "a\\b.txt",
             "a\0b.txt",
             "NUL",

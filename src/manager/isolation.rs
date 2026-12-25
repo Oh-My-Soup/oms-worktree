@@ -209,6 +209,29 @@ impl WorktreeManager {
             });
         }
 
+        // Never overwrite a branch currently checked out in the target repository or any linked
+        // worktree, even when `force_overwrite: true`.
+        let checked_out_in_target = self
+            .git
+            .current_branch(&repo.repo_root)
+            .await?
+            .is_some_and(|current| current == options.branch_name);
+        let checked_out_in_any_worktree = self
+            .git
+            .list_worktrees(&repo.repo_root)
+            .await?
+            .iter()
+            .any(|wt| wt.branch.as_deref() == Some(options.branch_name.as_str()));
+        if checked_out_in_target || checked_out_in_any_worktree {
+            return Err(WorktreeError::InvalidInput {
+                field: "branch_name",
+                reason: format!(
+                    "cannot update branch `{}` while it is checked out in a worktree",
+                    options.branch_name
+                ),
+            });
+        }
+
         let captured = self
             .capture_patch(
                 workspace,
@@ -517,19 +540,18 @@ impl WorktreeManager {
 
         let existing = self.git.list_worktrees(&repo.repo_root).await?;
         let (worktree_id, base_dir) =
-            self.allocate_worktree_slot(&slug, &repo.primary_root, &existing)?;
-        fs::create_dir_all(&base_dir).map_err(|source| WorktreeError::Io {
-            operation: "create isolated git base directory",
-            source,
-        })?;
+            self.allocate_and_create_worktree_dir(&slug, &repo.primary_root, &existing)?;
 
         // Write ownership marker BEFORE materializing the git worktree.
-        let _owner = write_owner_marker(
+        if let Err(err) = write_owner_marker(
             &base_dir,
             &request.run_id,
             created_at_ms,
             request.session_id,
-        )?;
+        ) {
+            let _cleanup = remove_dir_confined(&base_dir, &self.boundary);
+            return Err(err);
+        }
 
         let workspace_dir = base_dir.join(SANDBOX_WORKSPACE_DIRNAME);
         let add_args = vec![
@@ -643,18 +665,18 @@ impl WorktreeManager {
         slug: crate::types::WorktreeSlug,
         created_at_ms: u64,
     ) -> Result<IsolatedWorkspace, WorktreeError> {
-        let (worktree_id, base_dir) = self.allocate_worktree_slot(&slug, &canonical_source, &[])?;
-        fs::create_dir_all(&base_dir).map_err(|source| WorktreeError::Io {
-            operation: "create isolated reflink base directory",
-            source,
-        })?;
+        let (worktree_id, base_dir) =
+            self.allocate_and_create_worktree_dir(&slug, &canonical_source, &[])?;
 
-        let _owner = write_owner_marker(
+        if let Err(err) = write_owner_marker(
             &base_dir,
             &request.run_id,
             created_at_ms,
             request.session_id,
-        )?;
+        ) {
+            let _cleanup = remove_dir_confined(&base_dir, &self.boundary);
+            return Err(err);
+        }
 
         let workspace_dir = base_dir.join(SANDBOX_WORKSPACE_DIRNAME);
         let baseline_git_dir = base_dir.join(SANDBOX_BASELINE_GIT_DIRNAME);

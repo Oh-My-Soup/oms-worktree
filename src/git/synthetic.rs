@@ -50,17 +50,32 @@ impl GitRunner {
 
     /// Snapshot the full working tree of `repo_dir` into a tree OID via a temporary
     /// `GIT_INDEX_FILE`, leaving any real `.git/index` completely untouched.
+    ///
+    /// Seeds the temporary index with `git read-tree HEAD` when `HEAD` exists so tracked files
+    /// that match `.gitignore` patterns are preserved instead of generating phantom deletions.
     pub(crate) async fn snapshot_tree_in_git_repo(
         &self,
         repo_dir: &Path,
         temp_dir: &Path,
     ) -> Result<CommitSha, WorktreeError> {
+        self.ensure_no_unsafe_repo_config(repo_dir).await?;
         let temp_index = next_temp_index_path(temp_dir);
         let index_env = vec![(
             "GIT_INDEX_FILE".to_owned(),
             temp_index.to_string_lossy().into_owned(),
         )];
         let result = async {
+            if let Some(head_commit) = self.resolve_head(repo_dir).await? {
+                self.run_checked(
+                    repo_dir,
+                    "read-tree",
+                    &os_args(&["read-tree", head_commit.as_str()]),
+                    &index_env,
+                    None,
+                    None,
+                )
+                .await?;
+            }
             self.run_checked(
                 repo_dir,
                 "add",
@@ -133,8 +148,8 @@ impl GitRunner {
         result
     }
 
-    /// Compute a unified patch (`git diff --binary --no-color --no-ext-diff`) between two tree OIDs
-    /// in a Git repository.
+    /// Compute a unified patch (`git diff --binary --no-color --no-ext-diff --no-textconv`)
+    /// between two tree OIDs in a Git repository.
     pub(crate) async fn diff_trees_in_repo(
         &self,
         repo_dir: &Path,
@@ -151,6 +166,7 @@ impl GitRunner {
                     "--binary",
                     "--no-color",
                     "--no-ext-diff",
+                    "--no-textconv",
                     baseline_tree.as_str(),
                     current_tree.as_str(),
                 ]),
@@ -182,6 +198,7 @@ impl GitRunner {
                     "--binary",
                     "--no-color",
                     "--no-ext-diff",
+                    "--no-textconv",
                     baseline_tree.as_str(),
                     current_tree.as_str(),
                 ]),
@@ -205,6 +222,7 @@ impl GitRunner {
         &self,
         request: SyntheticCommitRequest<'_>,
     ) -> Result<CommitSha, WorktreeError> {
+        self.ensure_no_unsafe_repo_config(request.repo_dir).await?;
         let temp_index = next_temp_index_path(request.temp_dir);
         let index_env = vec![(
             "GIT_INDEX_FILE".to_owned(),
@@ -225,7 +243,7 @@ impl GitRunner {
                 .run_in_dir(
                     request.repo_dir,
                     "apply",
-                    &os_args(&["apply", "--cached", "--whitespace=nowarn", "-"]),
+                    &os_args(&["apply", "-p1", "--cached", "--whitespace=nowarn", "-"]),
                     &index_env,
                     Some(request.patch_text.as_bytes()),
                     None,
@@ -246,7 +264,14 @@ impl GitRunner {
                     self.run_checked(
                         request.repo_dir,
                         "apply",
-                        &os_args(&["apply", "--cached", "--3way", "--whitespace=nowarn", "-"]),
+                        &os_args(&[
+                            "apply",
+                            "-p1",
+                            "--cached",
+                            "--3way",
+                            "--whitespace=nowarn",
+                            "-",
+                        ]),
                         &index_env,
                         Some(request.patch_text.as_bytes()),
                         None,
@@ -326,7 +351,10 @@ impl GitRunner {
         check_only: bool,
         reverse: bool,
     ) -> Result<GitOutput, WorktreeError> {
-        let mut args = os_args(&["apply", "--whitespace=nowarn"]);
+        if target_is_git {
+            self.ensure_no_unsafe_repo_config(target_dir).await?;
+        }
+        let mut args = os_args(&["apply", "-p1", "--whitespace=nowarn"]);
         if reverse {
             args.push(OsString::from("--reverse"));
         }

@@ -1,26 +1,28 @@
 //! Unix platform helpers for confined workspace copying and `CoW` reflink probing (`CS-46`).
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{ffi::OsStr, os::unix::fs::MetadataExt as _, time::Duration};
 use std::{
-    ffi::OsStr,
     fs::{self, FileType, Permissions},
     os::unix::fs::PermissionsExt as _,
     path::Path,
-    time::Duration,
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use oms_confinement::{
     CaptureEnd, StdioConfig, capture_output, default_search_path, spawn_clean_env,
 };
 
-use crate::{
-    error::WorktreeError,
-    types::{CopyMechanism, ReflinkStatus},
-};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use crate::types::CopyMechanism;
+use crate::{error::WorktreeError, types::ReflinkStatus};
 
 /// Timeout for the one-shot OS `CoW`/reflink capability probe (`CS-37`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const REFLINK_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Bounded output capture limit for the `CoW` probe (`CS-37`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const REFLINK_PROBE_MAX_OUTPUT_BYTES: usize = 8 * 1024;
 
 pub(super) fn make_writable(path: &Path, mut perms: Permissions) {
@@ -86,8 +88,19 @@ pub(super) async fn probe_reflink(src: &Path, dst: &Path) -> ReflinkStatus {
     .await
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn same_filesystem(first: &Path, second: &Path) -> bool {
+    let Ok(first_meta) = fs::metadata(first) else {
+        return false;
+    };
+    let Ok(second_meta) = fs::metadata(second) else {
+        return false;
+    };
+    first_meta.dev() == second_meta.dev()
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(super) fn probe_reflink(_src: &Path, _dst: &Path) -> ReflinkStatus {
+pub(super) fn probe_reflink() -> ReflinkStatus {
     ReflinkStatus::FallbackCopy {
         reason: "CoW reflink probe unavailable on this Unix target; using portable copy".to_owned(),
     }

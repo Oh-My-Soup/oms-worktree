@@ -3,20 +3,25 @@
 //! Before any captured patch is passed to `git apply --check` or `git apply`, this module:
 //! 1. Verifies the patch byte size against explicit limits (`CS-37`).
 //! 2. Recomputes and checks the SHA-256 [`ContentDigest`] (`CS-34` fail closed on tampering).
-//! 3. Rejects raw NUL bytes and symlink-mode (`120000`) hunks unless explicitly allowed.
-//! 4. Parses every file path referenced by `diff --git`, `---`, `+++`, `rename from/to`, and
-//!    `copy from/to`, verifying that every path is a portable [`RelativeResourcePath`], never
-//!    touches `.git` metadata, and resolves strictly within the target [`WorkspaceBoundary`].
+//! 3. Rejects raw NUL bytes and octal symlink-mode (`(mode & 0o170000) == 0o120000`) hunks unless
+//!    explicitly allowed.
+//! 4. Strictly tracks hunk line counts and binary patch stanzas, and parses every file path
+//!    referenced by `diff --git`, `---`, `+++`, `rename from/to`, and `copy from/to`, verifying
+//!    that every path uses canonical `a/`/`b/` prefixes, is a portable [`RelativeResourcePath`],
+//!    never touches `.git` metadata (including `GIT~1` short-name aliases), and resolves strictly
+//!    within the target [`WorkspaceBoundary`].
 
-use std::{collections::BTreeSet, path::PathBuf};
+mod validate;
+
+use std::path::{Path, PathBuf};
 
 use oms_contracts::{ContentDigest, RelativeResourcePath};
 use oms_platform_fs_safe::WorkspaceBoundary;
 use serde::{Deserialize, Serialize};
 
+use self::validate::extract_and_validate_patch_paths;
 use crate::{
     error::WorktreeError,
-    sanitize::validate_patch_relative_path,
     types::{BranchName, CommitSha, IsolationRunId},
 };
 
@@ -277,274 +282,14 @@ pub(crate) fn validate_patch_for_target(
     let validated_paths =
         extract_and_validate_patch_paths(&patch.patch_text, allow_symlink_patches)?;
     for rel in &validated_paths {
-        let _contained = target_boundary.resolve(std::path::Path::new(rel.as_str()))?;
+        let _contained = target_boundary.resolve(Path::new(rel.as_str()))?;
     }
     Ok(validated_paths)
-}
-
-/// Extract and validate every touched path from unified diff headers.
-pub(crate) fn extract_and_validate_patch_paths(
-    patch_text: &str,
-    allow_symlink_patches: bool,
-) -> Result<Vec<RelativeResourcePath>, WorktreeError> {
-    if patch_text.bytes().any(|byte| byte == 0) {
-        return Err(WorktreeError::InvalidPatch {
-            reason: "patch payload must not contain NUL bytes".to_owned(),
-        });
-    }
-
-    let mut paths = BTreeSet::new();
-    let mut in_hunk_body = false;
-    let mut saw_header = false;
-
-    for raw_line in patch_text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            saw_header = true;
-            in_hunk_body = false;
-            let (left, right) = parse_diff_git_paths(rest)?;
-            insert_validated_path(&mut paths, &left)?;
-            insert_validated_path(&mut paths, &right)?;
-            continue;
-        }
-        if line.starts_with("@@ ") {
-            in_hunk_body = true;
-            continue;
-        }
-        if in_hunk_body {
-            // Hunk context/added/removed lines start with ' ', '+', '-', or '\'.
-            if !line.is_empty()
-                && !matches!(
-                    line.as_bytes().first().copied(),
-                    Some(b' ' | b'+' | b'-' | b'\\')
-                )
-            {
-                in_hunk_body = false;
-            } else {
-                continue;
-            }
-        }
-
-        if !allow_symlink_patches
-            && matches!(
-                line,
-                "new file mode 120000"
-                    | "deleted file mode 120000"
-                    | "old mode 120000"
-                    | "new mode 120000"
-            )
-        {
-            return Err(WorktreeError::InvalidPatch {
-                reason: "patches creating or modifying symlinks (mode 120000) are rejected"
-                    .to_owned(),
-            });
-        }
-
-        if let Some(path_token) = line.strip_prefix("--- ") {
-            saw_header = true;
-            if let Some(stripped) = strip_diff_prefix(path_token, "a/")? {
-                insert_validated_path(&mut paths, &stripped)?;
-            }
-        } else if let Some(path_token) = line.strip_prefix("+++ ") {
-            saw_header = true;
-            if let Some(stripped) = strip_diff_prefix(path_token, "b/")? {
-                insert_validated_path(&mut paths, &stripped)?;
-            }
-        } else if let Some(path_token) = line
-            .strip_prefix("rename from ")
-            .or_else(|| line.strip_prefix("rename to "))
-            .or_else(|| line.strip_prefix("copy from "))
-            .or_else(|| line.strip_prefix("copy to "))
-        {
-            saw_header = true;
-            let unquoted = unquote_git_path(path_token.trim())?;
-            insert_validated_path(&mut paths, &unquoted)?;
-        }
-    }
-
-    if !saw_header || paths.is_empty() {
-        return Err(WorktreeError::InvalidPatch {
-            reason: "non-empty patch contained no recognizable unified diff file headers"
-                .to_owned(),
-        });
-    }
-
-    Ok(paths.into_iter().collect())
-}
-
-fn insert_validated_path(
-    set: &mut BTreeSet<RelativeResourcePath>,
-    raw: &str,
-) -> Result<(), WorktreeError> {
-    let validated = validate_patch_relative_path(raw)?;
-    if !set.contains(&validated) && set.len() >= MAX_PATCH_TOUCHED_FILES {
-        return Err(WorktreeError::LimitExceeded {
-            resource: "patch touched files",
-            actual: u64::try_from(set.len().saturating_add(1)).unwrap_or(u64::MAX),
-            limit: u64::try_from(MAX_PATCH_TOUCHED_FILES).unwrap_or(u64::MAX),
-        });
-    }
-    set.insert(validated);
-    Ok(())
-}
-
-fn strip_diff_prefix(
-    raw_token: &str,
-    expected_prefix: &str,
-) -> Result<Option<String>, WorktreeError> {
-    // Strip optional trailing tab timestamp on non-git unified diffs.
-    let token = raw_token.split('\t').next().unwrap_or(raw_token).trim();
-    if token == "/dev/null" {
-        return Ok(None);
-    }
-    let unquoted = unquote_git_path(token)?;
-    if let Some(stripped) = unquoted.strip_prefix(expected_prefix) {
-        Ok(Some(stripped.to_owned()))
-    } else {
-        Ok(Some(unquoted))
-    }
-}
-
-fn parse_diff_git_paths(rest: &str) -> Result<(String, String), WorktreeError> {
-    let (first_raw, remainder) = split_next_git_path_token(rest)?;
-    let (second_raw, trailing) = split_next_git_path_token(remainder)?;
-    if !trailing.trim().is_empty() {
-        return Err(WorktreeError::InvalidPatch {
-            reason: "malformed `diff --git` header with extra trailing tokens".to_owned(),
-        });
-    }
-    let first = unquote_git_path(first_raw)?;
-    let second = unquote_git_path(second_raw)?;
-    let left = first
-        .strip_prefix("a/")
-        .ok_or_else(|| WorktreeError::InvalidPatch {
-            reason: format!("`diff --git` source path `{first}` missing `a/` prefix"),
-        })?
-        .to_owned();
-    let right = second
-        .strip_prefix("b/")
-        .ok_or_else(|| WorktreeError::InvalidPatch {
-            reason: format!("`diff --git` destination path `{second}` missing `b/` prefix"),
-        })?
-        .to_owned();
-    Ok((left, right))
-}
-
-fn split_next_git_path_token(input: &str) -> Result<(&str, &str), WorktreeError> {
-    let trimmed = input.trim_start();
-    if trimmed.is_empty() {
-        return Err(WorktreeError::InvalidPatch {
-            reason: "unexpected end of `diff --git` header".to_owned(),
-        });
-    }
-    if trimmed.starts_with('"') {
-        let mut escaped = false;
-        for (idx, ch) in trimmed.char_indices().skip(1) {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                let end = idx
-                    .checked_add(1)
-                    .ok_or(WorktreeError::ArithmeticOverflow {
-                        context: "quoted path end index",
-                    })?;
-                let token = trimmed
-                    .get(..end)
-                    .ok_or_else(|| WorktreeError::InvalidPatch {
-                        reason: "invalid quoted path boundary".to_owned(),
-                    })?;
-                let rest = trimmed.get(end..).unwrap_or("");
-                return Ok((token, rest));
-            }
-        }
-        return Err(WorktreeError::InvalidPatch {
-            reason: "unterminated quoted path in `diff --git` header".to_owned(),
-        });
-    }
-    if let Some(space_idx) = trimmed.find(" b/") {
-        let token = trimmed.get(..space_idx).unwrap_or(trimmed);
-        let rest = trimmed.get(space_idx..).unwrap_or("");
-        Ok((token, rest))
-    } else if let Some(space_idx) = trimmed.find(" \"b/") {
-        let token = trimmed.get(..space_idx).unwrap_or(trimmed);
-        let rest = trimmed.get(space_idx..).unwrap_or("");
-        Ok((token, rest))
-    } else {
-        Ok((trimmed, ""))
-    }
-}
-
-fn unquote_git_path(token: &str) -> Result<String, WorktreeError> {
-    if !token.starts_with('"') {
-        return Ok(token.to_owned());
-    }
-    let inner = token
-        .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
-        .ok_or_else(|| WorktreeError::InvalidPatch {
-            reason: "malformed quoted path in diff header".to_owned(),
-        })?;
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(ch) = chars.next() {
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        match chars.next() {
-            Some('"') => out.push('"'),
-            Some('\\') => out.push('\\'),
-            _ => {
-                return Err(WorktreeError::InvalidPatch {
-                    reason: "unsupported escape sequence in quoted patch path".to_owned(),
-                });
-            }
-        }
-    }
-    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rejects_patch_targeting_dot_git_traversal_or_symlink_mode() {
-        let dot_git_patch = "\
-diff --git a/.git/config b/.git/config
---- a/.git/config
-+++ b/.git/config
-@@ -1 +1 @@
--a
-+b
-";
-        assert!(extract_and_validate_patch_paths(dot_git_patch, false).is_err());
-
-        let traversal_patch = "\
-diff --git a/../escape.txt b/../escape.txt
---- a/../escape.txt
-+++ b/../escape.txt
-@@ -1 +1 @@
--a
-+b
-";
-        assert!(extract_and_validate_patch_paths(traversal_patch, false).is_err());
-
-        let symlink_patch = "\
-diff --git a/evil_link b/evil_link
-new file mode 120000
---- /dev/null
-+++ b/evil_link
-@@ -0,0 +1 @@
-+/etc/passwd
-";
-        assert!(extract_and_validate_patch_paths(symlink_patch, false).is_err());
-    }
 
     #[test]
     fn validates_normal_multi_file_patch_and_detects_digest_tampering() {

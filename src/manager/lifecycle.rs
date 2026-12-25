@@ -198,6 +198,28 @@ impl WorktreeManager {
             }
         }
 
+        if !request.force
+            && matches!(
+                entry.kind,
+                ManagedWorktreeKind::SnapshotSandbox | ManagedWorktreeKind::TaskIsolation
+            )
+            && !entry.path.join(".git").is_file()
+        {
+            let status = self
+                .status(
+                    &entry.path,
+                    entry.branch.as_ref(),
+                    meta.as_ref().and_then(|record| record.base_commit.as_ref()),
+                )
+                .await?;
+            if status.dirty {
+                return Err(WorktreeError::DirtyWorktree {
+                    identifier: request.id.to_string(),
+                    changed_files: status.changed_files.len(),
+                });
+            }
+        }
+
         remove_dir_confined(&contained.absolute, &self.boundary)?;
         self.delete_meta_record(&request.id);
         Ok(RemoveWorktreeReport {
@@ -399,11 +421,8 @@ impl WorktreeManager {
         slug: WorktreeSlug,
         created_at_ms: u64,
     ) -> Result<ManagedWorktree, WorktreeError> {
-        let (worktree_id, base_dir) = self.allocate_worktree_slot(&slug, &canonical_source, &[])?;
-        fs::create_dir_all(&base_dir).map_err(|source| WorktreeError::Io {
-            operation: "create snapshot base directory",
-            source,
-        })?;
+        let (worktree_id, base_dir) =
+            self.allocate_and_create_worktree_dir(&slug, &canonical_source, &[])?;
 
         let workspace_dir = base_dir.join(SANDBOX_WORKSPACE_DIRNAME);
         let baseline_git_dir = base_dir.join(SANDBOX_BASELINE_GIT_DIRNAME);
@@ -523,6 +542,27 @@ impl WorktreeManager {
         source_dir: &Path,
         existing_git_worktrees: &[PorcelainWorktree],
     ) -> Result<(WorktreeId, PathBuf), WorktreeError> {
+        self.allocate_slot_inner(slug, source_dir, existing_git_worktrees, false)
+    }
+
+    /// Atomically claim and create a fresh worktree container directory via `fs::create_dir`,
+    /// retrying disambiguation suffixes on `AlreadyExists` so concurrent calls never collide.
+    pub(crate) fn allocate_and_create_worktree_dir(
+        &self,
+        slug: &WorktreeSlug,
+        source_dir: &Path,
+        existing_git_worktrees: &[PorcelainWorktree],
+    ) -> Result<(WorktreeId, PathBuf), WorktreeError> {
+        self.allocate_slot_inner(slug, source_dir, existing_git_worktrees, true)
+    }
+
+    fn allocate_slot_inner(
+        &self,
+        slug: &WorktreeSlug,
+        source_dir: &Path,
+        existing_git_worktrees: &[PorcelainWorktree],
+        create_atomically: bool,
+    ) -> Result<(WorktreeId, PathBuf), WorktreeError> {
         let hash = hash_path_prefix(source_dir);
         let registered: BTreeSet<PathBuf> = existing_git_worktrees
             .iter()
@@ -551,16 +591,29 @@ impl WorktreeManager {
             if registered.contains(&contained.absolute) {
                 continue;
             }
-            match fs::symlink_metadata(&contained.absolute) {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    return Ok((id, contained.absolute));
+            if create_atomically {
+                match fs::create_dir(&contained.absolute) {
+                    Ok(()) => return Ok((id, contained.absolute)),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(source) => {
+                        return Err(WorktreeError::Io {
+                            operation: "atomically create worktree slot directory",
+                            source,
+                        });
+                    }
                 }
-                Ok(_) => {}
-                Err(source) => {
-                    return Err(WorktreeError::Io {
-                        operation: "probe worktree slot availability",
-                        source,
-                    });
+            } else {
+                match fs::symlink_metadata(&contained.absolute) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        return Ok((id, contained.absolute));
+                    }
+                    Ok(_) => {}
+                    Err(source) => {
+                        return Err(WorktreeError::Io {
+                            operation: "probe worktree slot availability",
+                            source,
+                        });
+                    }
                 }
             }
         }

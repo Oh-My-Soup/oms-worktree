@@ -31,7 +31,7 @@ pub(super) fn recreate_symlink(
     })
 }
 
-pub(super) fn probe_reflink(_src: &Path, _dst: &Path) -> ReflinkStatus {
+pub(super) fn probe_reflink() -> ReflinkStatus {
     ReflinkStatus::FallbackCopy {
         reason: "using OS CopyFileExW / portable bounded copy fallback".to_owned(),
     }

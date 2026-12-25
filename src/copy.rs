@@ -17,17 +17,21 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::PathBuf;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     ffi::OsStr,
     fs::{self, FileType},
     io,
-    path::{Path, PathBuf},
+    path::{Component, Path},
     time::Duration,
 };
 
 use oms_platform_fs_safe::{
     WorkspaceBoundary,
-    names::{is_portable_name, may_be_same_name},
+    names::{is_git_dir_name, is_portable_name},
 };
 use oms_platform_user::canonicalize;
 use serde::{Deserialize, Serialize};
@@ -153,8 +157,11 @@ pub async fn copy_workspace_confined(
         source,
     })?;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let reflink_status =
         probe_reflink_support(&canonical_source, &contained_dest.absolute, limits).await;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let reflink_status = system::probe_reflink();
     if limits.require_reflink && !reflink_status.is_reflink() {
         let reason = reflink_status
             .fallback_reason()
@@ -463,16 +470,50 @@ fn handle_symlink(
                 operation: "read workspace symlink target",
                 source,
             })?;
-            let resolved_check = state.source_boundary.resolve(src_path).map_err(|err| {
+            if target.as_os_str().is_empty() {
+                return Err(WorktreeError::SymlinkRejected {
+                    path: src_path.to_path_buf(),
+                    reason: "symlink target must not be empty".to_owned(),
+                });
+            }
+            if target.is_absolute()
+                || target.has_root()
+                || target
+                    .components()
+                    .any(|comp| matches!(comp, Component::RootDir | Component::Prefix(_)))
+            {
+                return Err(WorktreeError::SymlinkRejected {
+                    path: src_path.to_path_buf(),
+                    reason: "absolute symlink targets are rejected to preserve sandbox isolation"
+                        .to_owned(),
+                });
+            }
+            validate_relative_symlink_stays_inside_root(src_path, &target, state.source_root)?;
+
+            let _resolved_check = state.source_boundary.resolve(src_path).map_err(|err| {
                 WorktreeError::SymlinkRejected {
                     path: src_path.to_path_buf(),
                     reason: format!("symlink escapes or cannot resolve within source root: {err}"),
                 }
             })?;
-            if !resolved_check.absolute.starts_with(state.source_root) {
+            let canonical_target =
+                canonicalize(src_path).map_err(|err| WorktreeError::SymlinkRejected {
+                    path: src_path.to_path_buf(),
+                    reason: format!("cannot canonicalize symlink target: {err}"),
+                })?;
+            let Ok(relative_target) = canonical_target.strip_prefix(state.source_root) else {
                 return Err(WorktreeError::SymlinkRejected {
                     path: src_path.to_path_buf(),
                     reason: "symlink target escapes source workspace root".to_owned(),
+                });
+            };
+            if path_touches_excluded_name(&target, state.limits)
+                || path_touches_excluded_name(relative_target, state.limits)
+            {
+                return Err(WorktreeError::SymlinkRejected {
+                    path: src_path.to_path_buf(),
+                    reason: "symlink targets an excluded path (such as `.git` or `.env`)"
+                        .to_owned(),
                 });
             }
             state.account_entry()?;
@@ -483,11 +524,63 @@ fn handle_symlink(
     }
 }
 
+fn validate_relative_symlink_stays_inside_root(
+    src_path: &Path,
+    target: &Path,
+    source_root: &Path,
+) -> Result<(), WorktreeError> {
+    let Ok(src_rel) = src_path.strip_prefix(source_root) else {
+        return Err(WorktreeError::SymlinkRejected {
+            path: src_path.to_path_buf(),
+            reason: "symlink path is outside source workspace root".to_owned(),
+        });
+    };
+    let mut depth = src_rel
+        .parent()
+        .map_or(0usize, |parent| parent.components().count());
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => {
+                depth = depth
+                    .checked_add(1)
+                    .ok_or(WorktreeError::ArithmeticOverflow {
+                        context: "relative symlink depth",
+                    })?;
+            }
+            Component::ParentDir => {
+                let Some(next_depth) = depth.checked_sub(1) else {
+                    return Err(WorktreeError::SymlinkRejected {
+                        path: src_path.to_path_buf(),
+                        reason: "relative symlink traverses above workspace root".to_owned(),
+                    });
+                };
+                depth = next_depth;
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(WorktreeError::SymlinkRejected {
+                    path: src_path.to_path_buf(),
+                    reason: "absolute symlink targets are rejected to preserve sandbox isolation"
+                        .to_owned(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn path_touches_excluded_name(path: &Path, limits: &CopyLimits) -> bool {
+    path.components().any(|comp| match comp {
+        Component::Normal(name) => should_skip_name(name, limits),
+        _ => false,
+    })
+}
+
 fn should_skip_name(name: &OsStr, limits: &CopyLimits) -> bool {
     let Some(text) = name.to_str() else {
         return false;
     };
-    if limits.exclude_git_dir && may_be_same_name(text, ".git") {
+    if limits.exclude_git_dir && is_git_dir_name(text) {
         return true;
     }
     if limits.exclude_dotenv && is_dotenv_secret_name(text) {
@@ -510,19 +603,32 @@ fn is_dotenv_secret_name(name: &str) -> bool {
     false
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+static NEXT_REFLINK_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+
 /// Probe whether `source_dir` -> `dest_dir` supports OS copy-on-write reflinks without `unsafe`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 async fn probe_reflink_support(
     source_dir: &Path,
     dest_dir: &Path,
     limits: &CopyLimits,
 ) -> ReflinkStatus {
-    let sample_file = find_sample_regular_file(source_dir, limits, 0);
-    let probe_dst = dest_dir.join(format!(".oms-reflink-probe-{}", std::process::id()));
+    let mut visited_entries = 0usize;
+    let sample_file = find_sample_regular_file(source_dir, limits, 0, &mut visited_entries);
+    let seq = NEXT_REFLINK_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe_dst = dest_dir.join(format!(".oms-reflink-probe-{}-{seq}", std::process::id()));
 
     let (probe_src, created_scratch) = if let Some(existing) = sample_file {
         (existing, false)
     } else {
-        let scratch = dest_dir.join(format!(".oms-reflink-src-{}", std::process::id()));
+        // Never create a same-filesystem scratch source inside `dest_dir` when `source_dir`
+        // resides on a different device, as that would falsely report CoW support across devices.
+        if !system::same_filesystem(source_dir, dest_dir) {
+            return ReflinkStatus::FallbackCopy {
+                reason: "source workspace has no regular files and resides on a different filesystem from destination".to_owned(),
+            };
+        }
+        let scratch = dest_dir.join(format!(".oms-reflink-src-{}-{seq}", std::process::id()));
         if fs::write(&scratch, b"oms-reflink-probe\n").is_err() {
             return ReflinkStatus::FallbackCopy {
                 reason: "could not create temporary probe file".to_owned(),
@@ -531,10 +637,7 @@ async fn probe_reflink_support(
         (scratch, true)
     };
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let status = system::probe_reflink(&probe_src, &probe_dst).await;
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let status = system::probe_reflink(&probe_src, &probe_dst);
 
     if fs::remove_file(&probe_dst).is_err() {
         // Probe destination may not exist if CoW cloning was refused.
@@ -545,12 +648,22 @@ async fn probe_reflink_support(
     status
 }
 
-fn find_sample_regular_file(dir: &Path, limits: &CopyLimits, depth: usize) -> Option<PathBuf> {
-    if depth > 4 {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn find_sample_regular_file(
+    dir: &Path,
+    limits: &CopyLimits,
+    depth: usize,
+    visited: &mut usize,
+) -> Option<PathBuf> {
+    if depth > limits.max_depth || *visited >= limits.max_entries {
         return None;
     }
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
+        if *visited >= limits.max_entries {
+            return None;
+        }
+        *visited = visited.saturating_add(1);
         if should_skip_name(&entry.file_name(), limits) {
             continue;
         }
@@ -565,7 +678,7 @@ fn find_sample_regular_file(dir: &Path, limits: &CopyLimits, depth: usize) -> Op
         }
         if file_type.is_dir() {
             if let Some(found) =
-                find_sample_regular_file(&entry.path(), limits, depth.saturating_add(1))
+                find_sample_regular_file(&entry.path(), limits, depth.saturating_add(1), visited)
             {
                 return Some(found);
             }

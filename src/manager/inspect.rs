@@ -218,17 +218,21 @@ impl WorktreeManager {
                             &os_args(&[
                                 "diff",
                                 "--name-only",
+                                "-z",
+                                "--no-ext-diff",
+                                "--no-textconv",
                                 base_tree.as_str(),
                                 current_tree.as_str(),
                             ]),
                             GitRunOptions::default(),
                         )
                         .await?;
-                    let files: Vec<String> = String::from_utf8_lossy(&names_out.stdout)
-                        .lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .map(ToOwned::to_owned)
+                    let names_out = crate::git::ensure_success("diff", names_out)?;
+                    let files: Vec<String> = names_out
+                        .stdout
+                        .split(|byte| *byte == 0)
+                        .filter(|slice| !slice.is_empty())
+                        .map(|slice| String::from_utf8_lossy(slice).into_owned())
                         .collect();
                     (!files.is_empty(), files)
                 }
@@ -433,17 +437,51 @@ fn classify_git_worktree_entry(
         .and_then(Path::parent)
         .and_then(Path::parent)
         .map(Path::to_path_buf);
-    let source_dir = derived_parent_repo.or_else(|| meta.map(|record| record.source_dir.clone()));
 
-    let branch = read_head_branch(&parent_gitdir.join("HEAD"))
-        .or_else(|| meta.and_then(|record| record.branch.clone()));
+    let (source_dir, branch, orphan_reason) = if let Some(record) = meta {
+        // Trust OMS's protected `.oms-meta/<id>.json` provenance ahead of the mutable `.git`
+        // pointer inside the worktree so tampering with `.git` cannot redirect `list`/`remove`
+        // onto another repository.
+        let trusted_source =
+            canonicalize(&record.source_dir).unwrap_or_else(|_| record.source_dir.clone());
+        let expected_worktrees_dir = canonicalize(&trusted_source.join(".git").join("worktrees"));
+        let pointer_matches_provenance = parent_gitdir.is_dir()
+            && derived_parent_repo.as_ref().is_some_and(|derived| {
+                canonicalize(derived).unwrap_or_else(|_| derived.clone()) == trusted_source
+            })
+            && expected_worktrees_dir
+                .is_ok_and(|expected| parent_gitdir.parent() == Some(expected.as_path()));
 
-    let orphan_reason = if !parent_gitdir.is_dir() {
-        Some("parent repo no longer tracks this worktree".to_owned())
-    } else if source_dir.as_ref().is_some_and(|repo| !repo.is_dir()) {
-        Some("parent repository directory missing".to_owned())
+        let branch = if pointer_matches_provenance {
+            read_head_branch(&parent_gitdir.join("HEAD")).or_else(|| record.branch.clone())
+        } else {
+            record.branch.clone()
+        };
+
+        let orphan_reason = if !trusted_source.is_dir() {
+            Some("parent repository directory missing".to_owned())
+        } else if !parent_gitdir.is_dir() {
+            Some("parent repo no longer tracks this worktree".to_owned())
+        } else if !pointer_matches_provenance {
+            Some("`.git` pointer does not match recorded parent repository provenance".to_owned())
+        } else {
+            None
+        };
+
+        (Some(trusted_source), branch, orphan_reason)
     } else {
-        None
+        let branch = read_head_branch(&parent_gitdir.join("HEAD"));
+        let orphan_reason = if !parent_gitdir.is_dir() {
+            Some("parent repo no longer tracks this worktree".to_owned())
+        } else if derived_parent_repo
+            .as_ref()
+            .is_some_and(|repo| !repo.is_dir())
+        {
+            Some("parent repository directory missing".to_owned())
+        } else {
+            None
+        };
+        (derived_parent_repo, branch, orphan_reason)
     };
 
     ManagedWorktreeEntry {

@@ -46,8 +46,9 @@ pub const DEFAULT_MAX_GIT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const GIT_PROGRAM_NAME: &str = if cfg!(windows) { "git.exe" } else { "git" };
 
 /// Safe Git `-c` overrides placed before the subcommand so hostile `.git/config` cannot run hooks,
-/// filesystem monitors, background GC, or GPG pinentry.
-const SAFE_GIT_CONFIG_ARGS: [&str; 14] = [
+/// filesystem monitors, external diff programs, background GC, or GPG pinentry, and so non-ASCII
+/// paths and `a/`/`b/` diff prefixes remain deterministic across repositories.
+const SAFE_GIT_CONFIG_ARGS: [&str; 28] = [
     "-c",
     "core.fsmonitor=false",
     "-c",
@@ -58,11 +59,25 @@ const SAFE_GIT_CONFIG_ARGS: [&str; 14] = [
         "core.hooksPath=/dev/null"
     },
     "-c",
+    "core.quotePath=false",
+    "-c",
+    "core.pager=cat",
+    "-c",
+    "diff.noprefix=false",
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "diff.external=",
+    "-c",
     "maintenance.autoDetach=false",
     "-c",
     "gc.autoDetach=false",
     "-c",
+    "gc.auto=0",
+    "-c",
     "commit.gpgSign=false",
+    "-c",
+    "tag.gpgSign=false",
     "-c",
     "core.autocrlf=false",
     "-c",
@@ -347,6 +362,69 @@ impl GitRunner {
         ensure_success(subcommand, output)
     }
 
+    /// Fail closed if the repository's local or worktree Git configuration defines executable
+    /// `filter.*` or `merge.*.driver` programs (OMS precedent: `oms-admin::git_status`).
+    pub(crate) async fn ensure_no_unsafe_repo_config(
+        &self,
+        dir: &Path,
+    ) -> Result<(), WorktreeError> {
+        let output = self
+            .run_in_dir(
+                dir,
+                "config",
+                &os_args(&[
+                    "config",
+                    "--includes",
+                    "--show-scope",
+                    "--null",
+                    "--name-only",
+                    "--get-regexp",
+                    r"^(filter\.|merge\..+\.driver$)",
+                ]),
+                &[],
+                None,
+                None,
+            )
+            .await?;
+
+        match output.exit_code {
+            Some(1) => Ok(()),
+            Some(0) => {
+                let raw = output.stdout.strip_suffix(&[0]).unwrap_or(&output.stdout);
+                let mut fields = raw.split(|byte| *byte == 0);
+                while let Some(scope) = fields.next() {
+                    if scope.is_empty() {
+                        break;
+                    }
+                    let key_bytes = fields.next().unwrap_or(b"<unknown>");
+                    if !matches!(scope, b"global" | b"system" | b"command") {
+                        let scope_str = String::from_utf8_lossy(scope);
+                        let key_str = String::from_utf8_lossy(key_bytes);
+                        return Err(WorktreeError::UnsafeGitConfig {
+                            path: dir.to_path_buf(),
+                            reason: format!(
+                                "repository defines `{key_str}` in `{scope_str}` config scope; \
+                                 repo-defined filters and merge drivers are blocked"
+                            ),
+                        });
+                    }
+                }
+                Ok(())
+            }
+            _ => {
+                let stderr = redact_sensitive_text(String::from_utf8_lossy(&output.stderr).trim());
+                Err(WorktreeError::UnsafeGitConfig {
+                    path: dir.to_path_buf(),
+                    reason: if stderr.is_empty() {
+                        "failed to inspect repository git config for unsafe filters".to_owned()
+                    } else {
+                        format!("failed to inspect repository git config: {stderr}")
+                    },
+                })
+            }
+        }
+    }
+
     /// Inspect `dir` to determine whether it belongs to a non-bare Git repository.
     pub(crate) async fn discover_repo(&self, dir: &Path) -> Result<RepoInfo, WorktreeError> {
         let bare_check = self
@@ -391,6 +469,8 @@ impl GitRunner {
         }
         let repo_root =
             canonicalize(Path::new(&raw_root)).unwrap_or_else(|_| PathBuf::from(&raw_root));
+
+        self.ensure_no_unsafe_repo_config(&repo_root).await?;
 
         let common_out = self
             .run_checked(
@@ -568,6 +648,7 @@ impl GitRunner {
         &self,
         dir: &Path,
     ) -> Result<PorcelainStatus, WorktreeError> {
+        self.ensure_no_unsafe_repo_config(dir).await?;
         let output = self
             .run_checked(
                 dir,
