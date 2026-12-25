@@ -583,8 +583,10 @@ mod tests {
             run_id: None,
             reflink_status: None,
         };
+        let mut expected = record.clone();
+        expected.source_dir = canonicalize(tmp.path()).unwrap();
         manager.save_meta_record(&record).unwrap();
-        assert_eq!(manager.load_meta_record(&valid_id).unwrap(), Some(record));
+        assert_eq!(manager.load_meta_record(&valid_id).unwrap(), Some(expected));
 
         // Oversized provenance record exceeding the bounded sidecar cap fails closed.
         let big_id = WorktreeId::parse("oversized-wt").unwrap();
