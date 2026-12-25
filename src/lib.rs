@@ -1,5 +1,4 @@
-//! `oms-worktree` — Managed Git worktree and `CoW`/reflink workspace isolation engine for OMS
-//! (`[P1-21]`).
+//! `oms-worktree` — Managed Git worktree and `CoW`/reflink workspace isolation engine for OMS.
 //!
 //! # Security & Architectural Guarantees (RFC-0001, RFC-0002)
 //! - `#![forbid(unsafe_code)]`: zero `unsafe` across the entire crate (`CS-15`, `CS-64`).

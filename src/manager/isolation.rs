@@ -10,7 +10,10 @@ use crate::{
     copy::{copy_workspace_confined, remove_dir_confined},
     error::{WorktreeError, redact_sensitive_text},
     git::{CommitIdentity, RepoInfo, SyntheticCommitRequest, ensure_success, os_args},
-    manager::{IsolatedRunRequest, IsolatedWorkspace, WorktreeManager},
+    manager::{
+        IsolatedRunRequest, IsolatedWorkspace, WorktreeManager,
+        inspect::verify_worktree_belongs_to_repo,
+    },
     ownership::{
         SANDBOX_BASELINE_GIT_DIRNAME, SANDBOX_WORKSPACE_DIRNAME, WorktreeMetaRecord,
         write_owner_marker,
@@ -104,11 +107,13 @@ impl WorktreeManager {
         options: CapturePatchOptions,
     ) -> Result<CapturedPatch, WorktreeError> {
         let patch_text = if let Some(git_dir) = &workspace.baseline_git_dir {
+            let contained_git_dir = self.boundary.resolve(git_dir)?;
+            let contained_workspace = self.boundary.resolve(&workspace.workspace_path)?;
             let current_tree = self
                 .git
                 .snapshot_tree_with_external_git_dir(
-                    git_dir,
-                    &workspace.workspace_path,
+                    &contained_git_dir.absolute,
+                    &contained_workspace.absolute,
                     &self.temp_index_dir(),
                     Some(&workspace.baseline_tree),
                     &[],
@@ -119,7 +124,7 @@ impl WorktreeManager {
             } else {
                 self.git
                     .diff_trees_with_external_git_dir(
-                        git_dir,
+                        &contained_git_dir.absolute,
                         &workspace.baseline_tree,
                         &current_tree,
                         options.max_patch_bytes,
@@ -338,18 +343,11 @@ impl WorktreeManager {
             return Ok(PatchCheckOutcome::EmptyNoop);
         }
 
-        let target_is_git = canonical_target.join(".git").exists();
         let normalized = ensure_trailing_newline(&patch.patch_text);
 
         let forward = self
             .git
-            .run_apply(
-                &canonical_target,
-                target_is_git,
-                normalized.as_bytes(),
-                true,
-                false,
-            )
+            .run_apply(&canonical_target, normalized.as_bytes(), true, false)
             .await?;
         if forward.success {
             return Ok(PatchCheckOutcome::Applicable { touched_files });
@@ -357,13 +355,7 @@ impl WorktreeManager {
 
         let reverse = self
             .git
-            .run_apply(
-                &canonical_target,
-                target_is_git,
-                normalized.as_bytes(),
-                true,
-                true,
-            )
+            .run_apply(&canonical_target, normalized.as_bytes(), true, true)
             .await?;
         if reverse.success {
             return Ok(PatchCheckOutcome::AlreadyApplied { touched_files });
@@ -405,32 +397,19 @@ impl WorktreeManager {
             });
         }
 
-        let target_is_git = canonical_target.join(".git").exists();
         let normalized = ensure_trailing_newline(&patch.patch_text);
 
         // Mandatory dry-run `git apply --check` BEFORE any mutation (`CS-34`).
         let check_out = self
             .git
-            .run_apply(
-                &canonical_target,
-                target_is_git,
-                normalized.as_bytes(),
-                true,
-                false,
-            )
+            .run_apply(&canonical_target, normalized.as_bytes(), true, false)
             .await?;
 
         if !check_out.success {
             if options.check_idempotent {
                 let reverse_out = self
                     .git
-                    .run_apply(
-                        &canonical_target,
-                        target_is_git,
-                        normalized.as_bytes(),
-                        true,
-                        true,
-                    )
+                    .run_apply(&canonical_target, normalized.as_bytes(), true, true)
                     .await?;
                 if reverse_out.success {
                     return Ok(ApplyPatchReport {
@@ -456,13 +435,7 @@ impl WorktreeManager {
 
         let apply_out = self
             .git
-            .run_apply(
-                &canonical_target,
-                target_is_git,
-                normalized.as_bytes(),
-                false,
-                false,
-            )
+            .run_apply(&canonical_target, normalized.as_bytes(), false, false)
             .await?;
         ensure_success("apply", apply_out)?;
 
@@ -479,7 +452,37 @@ impl WorktreeManager {
         &self,
         workspace: &IsolatedWorkspace,
     ) -> Result<(), WorktreeError> {
+        if !workspace.base_dir.is_absolute() {
+            return Err(WorktreeError::InvalidInput {
+                field: "base_dir",
+                reason: "isolated workspace base_dir must be an absolute path".to_owned(),
+            });
+        }
+        if !workspace.workspace_path.is_absolute() {
+            return Err(WorktreeError::InvalidInput {
+                field: "workspace_path",
+                reason: "isolated workspace_path must be an absolute path".to_owned(),
+            });
+        }
         let contained_base = self.boundary.resolve(&workspace.base_dir)?;
+        if contained_base.relative.as_os_str().is_empty() {
+            return Err(WorktreeError::InvalidInput {
+                field: "base_dir",
+                reason: "cannot remove worktree root itself".to_owned(),
+            });
+        }
+        let contained_workspace = self.boundary.resolve(&workspace.workspace_path)?;
+        if contained_workspace.relative.as_os_str().is_empty()
+            || !contained_workspace
+                .absolute
+                .starts_with(&contained_base.absolute)
+        {
+            return Err(WorktreeError::InvalidInput {
+                field: "workspace_path",
+                reason: "isolated workspace_path must be contained inside workspace base_dir"
+                    .to_owned(),
+            });
+        }
         if matches!(workspace.strategy, MaterializedStrategy::GitWorktree { .. })
             && workspace.source_dir.is_dir()
         {
@@ -488,22 +491,29 @@ impl WorktreeManager {
             self.git
                 .ensure_no_unsafe_repo_config(&workspace.source_dir)
                 .await?;
-            let _rm = self
-                .git
-                .run_in_dir(
-                    &workspace.source_dir,
-                    "worktree remove",
-                    &[
-                        OsString::from("worktree"),
-                        OsString::from("remove"),
-                        OsString::from("--force"),
-                        workspace.workspace_path.as_os_str().to_os_string(),
-                    ],
-                    &[],
-                    None,
-                    None,
-                )
-                .await;
+            if verify_worktree_belongs_to_repo(&contained_workspace.absolute, &workspace.source_dir)
+            {
+                self.git
+                    .ensure_no_unsafe_repo_config(&contained_workspace.absolute)
+                    .await?;
+                let _rm = self
+                    .git
+                    .run_in_dir(
+                        &workspace.source_dir,
+                        "worktree remove",
+                        &[
+                            OsString::from("worktree"),
+                            OsString::from("remove"),
+                            OsString::from("--force"),
+                            OsString::from("--"),
+                            contained_workspace.absolute.as_os_str().to_os_string(),
+                        ],
+                        &[],
+                        None,
+                        None,
+                    )
+                    .await;
+            }
             let _prune = self
                 .git
                 .run_in_dir(
@@ -586,13 +596,7 @@ impl WorktreeManager {
         if !carried_patch.trim().is_empty() {
             let apply_out = self
                 .git
-                .run_apply(
-                    &canonical_workspace,
-                    true,
-                    carried_patch.as_bytes(),
-                    false,
-                    false,
-                )
+                .run_apply(&canonical_workspace, carried_patch.as_bytes(), false, false)
                 .await?;
             if !apply_out.success {
                 let _cleanup_wt = self

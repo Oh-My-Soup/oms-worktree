@@ -9,6 +9,8 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+use oms_platform_user::canonicalize;
+
 use super::{GitOutput, GitRunOptions, GitRunner, SAFE_GIT_CONFIG_ARGS, ensure_success, os_args};
 use crate::{error::WorktreeError, types::CommitSha};
 
@@ -123,6 +125,7 @@ impl GitRunner {
         seed_tree: Option<&CommitSha>,
         force_add_paths: &[String],
     ) -> Result<CommitSha, WorktreeError> {
+        self.ensure_no_unsafe_git_dir_config(git_dir).await?;
         let temp_index = next_temp_index_path(temp_dir);
         let index_env = vec![(
             "GIT_INDEX_FILE".to_owned(),
@@ -240,6 +243,7 @@ impl GitRunner {
         current_tree: &CommitSha,
         max_patch_bytes: usize,
     ) -> Result<String, WorktreeError> {
+        self.ensure_no_unsafe_git_dir_config(git_dir).await?;
         let output = self
             .run_with_git_dir(
                 git_dir,
@@ -393,19 +397,77 @@ impl GitRunner {
     }
 
     /// Run `git apply` (or `--check` / `--reverse --check`) in `target_dir`, setting
-    /// `GIT_CEILING_DIRECTORIES` when `target_dir` is a non-git directory so an unrelated outer
-    /// Git repository can never be picked up accidentally.
+    /// `GIT_CEILING_DIRECTORIES` to `target_dir.parent()` so an unrelated outer Git repository
+    /// cannot be picked up accidentally, inspecting repository config under that exact same
+    /// environment, and refusing bare or git-dir-layout target directories fail-closed.
     pub(crate) async fn run_apply(
         &self,
         target_dir: &Path,
-        target_is_git: bool,
         patch_bytes: &[u8],
         check_only: bool,
         reverse: bool,
     ) -> Result<GitOutput, WorktreeError> {
-        if target_is_git {
-            self.ensure_no_unsafe_repo_config(target_dir).await?;
+        let mut extra_env = Vec::new();
+        if let Some(parent) = target_dir.parent() {
+            if let Ok(ceiling) = env::join_paths([parent]) {
+                if let Ok(text) = ceiling.into_string() {
+                    extra_env.push(("GIT_CEILING_DIRECTORIES".to_owned(), text));
+                }
+            }
         }
+
+        self.ensure_no_unsafe_repo_config_with_env(target_dir, &extra_env)
+            .await?;
+
+        let probe = self
+            .run_in_dir(
+                target_dir,
+                "rev-parse",
+                &os_args(&[
+                    "rev-parse",
+                    "--is-bare-repository",
+                    "--is-inside-git-dir",
+                    "--is-inside-work-tree",
+                    "--git-dir",
+                ]),
+                &extra_env,
+                None,
+                None,
+            )
+            .await?;
+        if probe.success {
+            let stdout = String::from_utf8_lossy(&probe.stdout);
+            let mut lines = stdout.lines().map(str::trim);
+            let is_bare = lines
+                .next()
+                .is_some_and(|val| val.eq_ignore_ascii_case("true"));
+            let is_inside_git_dir = lines
+                .next()
+                .is_some_and(|val| val.eq_ignore_ascii_case("true"));
+            let is_inside_work_tree = lines
+                .next()
+                .is_some_and(|val| val.eq_ignore_ascii_case("true"));
+            let raw_git_dir = lines.next().unwrap_or("");
+            let git_dir_is_target = if raw_git_dir.is_empty() {
+                false
+            } else {
+                let resolved_git_dir = if Path::new(raw_git_dir).is_absolute() {
+                    PathBuf::from(raw_git_dir)
+                } else {
+                    target_dir.join(raw_git_dir)
+                };
+                match (canonicalize(&resolved_git_dir), canonicalize(target_dir)) {
+                    (Ok(real_git), Ok(real_target)) => real_git == real_target,
+                    _ => raw_git_dir == ".",
+                }
+            };
+            if is_bare || is_inside_git_dir || !is_inside_work_tree || git_dir_is_target {
+                return Err(WorktreeError::BareRepository {
+                    path: target_dir.to_path_buf(),
+                });
+            }
+        }
+
         let mut args = os_args(&["apply", "-p1", "--whitespace=nowarn"]);
         if reverse {
             args.push(OsString::from("--reverse"));
@@ -414,17 +476,6 @@ impl GitRunner {
             args.push(OsString::from("--check"));
         }
         args.push(OsString::from("-"));
-
-        let mut extra_env = Vec::new();
-        if !target_is_git {
-            if let Some(parent) = target_dir.parent() {
-                if let Ok(ceiling) = env::join_paths([parent]) {
-                    if let Ok(text) = ceiling.into_string() {
-                        extra_env.push(("GIT_CEILING_DIRECTORIES".to_owned(), text));
-                    }
-                }
-            }
-        }
 
         self.run_in_dir(
             target_dir,

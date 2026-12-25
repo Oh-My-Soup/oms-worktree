@@ -17,7 +17,7 @@ use crate::{
     manager::{
         AddWorktreeRequest, ClearFailure, ClearWorktreesOptions, ClearWorktreesReport,
         MAX_DISAMBIGUATION_ATTEMPTS, ManagedWorktree, RemoveWorktreeReport, RemoveWorktreeRequest,
-        WorktreeManager,
+        WorktreeManager, inspect::verify_worktree_belongs_to_repo,
     },
     ownership::{SANDBOX_BASELINE_GIT_DIRNAME, SANDBOX_WORKSPACE_DIRNAME, WorktreeMetaRecord},
     sanitize::{hash_path_prefix, sanitize_branch_to_slug, sanitize_raw_slug},
@@ -112,42 +112,74 @@ impl WorktreeManager {
         let mut deleted_branch = None;
         let mut kept_branch = None;
 
-        if entry.kind == ManagedWorktreeKind::GitWorktree
+        let dot_git_is_file = fs::symlink_metadata(entry.path.join(".git"))
+            .is_ok_and(|stat| !stat.file_type().is_symlink() && stat.is_file());
+        let has_snapshot_baseline = entry.reflink_status.is_some()
+            || fs::symlink_metadata(contained.absolute.join(SANDBOX_BASELINE_GIT_DIRNAME))
+                .is_ok_and(|stat| !stat.file_type().is_symlink() && stat.is_dir());
+        let is_git_backed_entry = entry.kind == ManagedWorktreeKind::GitWorktree
             || (entry.kind == ManagedWorktreeKind::TaskIsolation
-                && entry.path.join(".git").is_file())
-        {
+                && dot_git_is_file
+                && !has_snapshot_baseline);
+
+        if is_git_backed_entry {
             if let Some(parent_repo) = entry.source_dir.as_deref() {
                 if parent_repo.is_dir() {
                     let lock = self.repo_lock(parent_repo);
                     let _guard = lock.lock().await;
                     self.git.ensure_no_unsafe_repo_config(parent_repo).await?;
 
-                    let branch_moved = if let (Some(branch), Some(base_sha)) = (
-                        entry.branch.as_ref(),
-                        meta.as_ref().and_then(|record| record.base_commit.as_ref()),
-                    ) {
-                        self.git
-                            .resolve_ref_optional(parent_repo, &branch.full_ref())
-                            .await
-                            .ok()
-                            .flatten()
-                            .is_some_and(|tip| &tip != base_sha)
+                    let verified_linked_worktree =
+                        self.boundary.resolve(&entry.path).is_ok_and(|resolved| {
+                            verify_worktree_belongs_to_repo(&resolved.absolute, parent_repo)
+                        });
+
+                    let branch_moved = if let Some(branch) = entry.branch.as_ref() {
+                        if let Some(base_sha) =
+                            meta.as_ref().and_then(|record| record.base_commit.as_ref())
+                        {
+                            self.git
+                                .resolve_ref_optional(parent_repo, &branch.full_ref())
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_none_or(|tip| &tip != base_sha)
+                        } else {
+                            // Without recorded `base_commit` provenance, assume the branch may
+                            // have moved so non-force removal preserves it (`CS-34`).
+                            true
+                        }
                     } else {
                         false
                     };
 
-                    let mut rm_args = os_args(&["worktree", "remove"]);
-                    if request.force {
-                        rm_args.push(OsString::from("--force"));
-                    }
-                    rm_args.push(entry.path.as_os_str().to_os_string());
+                    if verified_linked_worktree {
+                        // Also inspect the linked worktree's own `config.worktree` scope when
+                        // `extensions.worktreeConfig = true` before running `git worktree remove`.
+                        self.git.ensure_no_unsafe_repo_config(&entry.path).await?;
 
-                    let rm_res = self
-                        .git
-                        .run_in_dir(parent_repo, "worktree remove", &rm_args, &[], None, None)
-                        .await?;
-                    if !rm_res.success && !request.force {
-                        crate::git::ensure_success("worktree remove", rm_res)?;
+                        let mut rm_args = os_args(&["worktree", "remove"]);
+                        if request.force {
+                            rm_args.push(OsString::from("--force"));
+                        }
+                        rm_args.push(OsString::from("--"));
+                        rm_args.push(entry.path.as_os_str().to_os_string());
+
+                        let rm_res = self
+                            .git
+                            .run_in_dir(parent_repo, "worktree remove", &rm_args, &[], None, None)
+                            .await?;
+                        if !rm_res.success && !request.force {
+                            crate::git::ensure_success("worktree remove", rm_res)?;
+                        }
+                    } else if !request.force {
+                        return Err(WorktreeError::InvalidInput {
+                            field: "worktree_id",
+                            reason: format!(
+                                "worktree `{}` has an unverified or tampered `.git` link; pass force=true to remove",
+                                request.id
+                            ),
+                        });
                     }
 
                     remove_dir_confined(&contained.absolute, &self.boundary)?;
@@ -201,6 +233,15 @@ impl WorktreeManager {
                     });
                 }
             }
+            if !request.force {
+                return Err(WorktreeError::InvalidInput {
+                    field: "worktree_id",
+                    reason: format!(
+                        "worktree `{}` has an unverified or missing parent repository; pass force=true to remove",
+                        request.id
+                    ),
+                });
+            }
         }
 
         if !request.force
@@ -208,7 +249,7 @@ impl WorktreeManager {
                 entry.kind,
                 ManagedWorktreeKind::SnapshotSandbox | ManagedWorktreeKind::TaskIsolation
             )
-            && !entry.path.join(".git").is_file()
+            && !is_git_backed_entry
         {
             let status = self
                 .status(
@@ -374,7 +415,7 @@ impl WorktreeManager {
         if !carried_patch.trim().is_empty() {
             let apply_out = self
                 .git
-                .run_apply(&canonical_wt, true, carried_patch.as_bytes(), false, false)
+                .run_apply(&canonical_wt, carried_patch.as_bytes(), false, false)
                 .await?;
             if !apply_out.success {
                 let _cleanup_wt = self

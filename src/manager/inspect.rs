@@ -187,15 +187,13 @@ impl WorktreeManager {
             });
         }
 
-        // Case 2: Reflink/snapshot sandbox with sibling `baseline.git`.
-        let maybe_base_dir = resolved_path.parent();
-        let baseline_git = maybe_base_dir.map(|parent| parent.join(SANDBOX_BASELINE_GIT_DIRNAME));
-        if let Some(git_dir) = baseline_git.filter(|path| path.is_dir()) {
-            let meta = maybe_base_dir
-                .and_then(|parent| parent.file_name())
-                .and_then(|name| name.to_str())
-                .and_then(|name| WorktreeId::parse(name).ok())
-                .and_then(|id| self.load_meta_record(&id).ok().flatten());
+        // Case 2: Reflink/snapshot sandbox strictly confined under `self.boundary` with a
+        // non-symlink sibling `baseline.git`.
+        if let Some((sandbox_id, git_dir)) =
+            self.resolve_confined_snapshot_baseline(&resolved_path)?
+        {
+            self.git.ensure_no_unsafe_git_dir_config(&git_dir).await?;
+            let meta = self.load_meta_record(&sandbox_id).ok().flatten();
             let baseline_tree = meta
                 .as_ref()
                 .and_then(|record| record.baseline_tree.as_ref());
@@ -283,6 +281,66 @@ impl WorktreeManager {
         })
     }
 
+    fn resolve_confined_snapshot_baseline(
+        &self,
+        resolved_path: &Path,
+    ) -> Result<Option<(WorktreeId, PathBuf)>, WorktreeError> {
+        if !resolved_path.is_absolute() {
+            return Ok(None);
+        }
+        let Ok(contained_ws) = self.boundary.resolve(resolved_path) else {
+            return Ok(None);
+        };
+        if contained_ws.absolute.file_name() != Some(OsStr::new(SANDBOX_WORKSPACE_DIRNAME)) {
+            return Ok(None);
+        }
+        let Some(base_dir) = contained_ws.absolute.parent() else {
+            return Ok(None);
+        };
+        if base_dir.parent() != Some(self.worktree_root()) {
+            return Ok(None);
+        }
+        let Ok(base_meta) = fs::symlink_metadata(base_dir) else {
+            return Ok(None);
+        };
+        if base_meta.file_type().is_symlink() || !base_meta.is_dir() {
+            return Ok(None);
+        }
+        let Some(base_name) = base_dir.file_name().and_then(OsStr::to_str) else {
+            return Ok(None);
+        };
+        if base_name == META_STORE_DIRNAME || base_name == TEMP_INDEX_DIRNAME {
+            return Ok(None);
+        }
+        let Ok(worktree_id) = WorktreeId::parse(base_name) else {
+            return Ok(None);
+        };
+
+        let baseline_git = base_dir.join(SANDBOX_BASELINE_GIT_DIRNAME);
+        match fs::symlink_metadata(&baseline_git) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(WorktreeError::SymlinkRejected {
+                        path: baseline_git,
+                        reason: "sandbox baseline.git must not be a symlink".to_owned(),
+                    });
+                }
+                if !meta.is_dir() {
+                    return Ok(None);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => {
+                return Err(WorktreeError::Io {
+                    operation: "stat sandbox baseline.git",
+                    source,
+                });
+            }
+        }
+        let contained_git = self.boundary.resolve(&baseline_git)?;
+        Ok(Some((worktree_id, contained_git.absolute)))
+    }
+
     pub(crate) fn classify_managed_dir(
         &self,
         id: WorktreeId,
@@ -294,8 +352,15 @@ impl WorktreeManager {
         let workspace_subdir = base_dir.join(SANDBOX_WORKSPACE_DIRNAME);
         let baseline_git = base_dir.join(SANDBOX_BASELINE_GIT_DIRNAME);
 
+        let owner_exists = fs::symlink_metadata(&owner_file)
+            .is_ok_and(|stat| !stat.file_type().is_symlink() && stat.is_file());
+        let workspace_is_dir = fs::symlink_metadata(&workspace_subdir)
+            .is_ok_and(|stat| !stat.file_type().is_symlink() && stat.is_dir());
+        let baseline_git_is_dir = fs::symlink_metadata(&baseline_git)
+            .is_ok_and(|stat| !stat.file_type().is_symlink() && stat.is_dir());
+
         // 1. Task-isolation sandbox.
-        if owner_file.exists()
+        if owner_exists
             || meta
                 .as_ref()
                 .is_some_and(|record| record.kind == ManagedWorktreeKind::TaskIsolation)
@@ -310,31 +375,46 @@ impl WorktreeManager {
                     Some("task-isolation leftover (missing or malformed owner marker)".to_owned())
                 }
             };
-            let path = if workspace_subdir.is_dir() {
+            let path = if workspace_is_dir {
                 workspace_subdir
             } else {
                 base_dir.clone()
+            };
+            // Only populate external-repo provenance from protected `.oms-meta/<id>.json` or a
+            // verified `<parent_gitdir>/gitdir` back-pointer (never from untrusted in-directory
+            // sidecar files).
+            let (source_dir, branch) = if let Some(record) = meta.as_ref() {
+                let trusted_source =
+                    canonicalize(&record.source_dir).unwrap_or_else(|_| record.source_dir.clone());
+                (Some(trusted_source), record.branch.clone())
+            } else if let Some(verified) = verify_worktree_dir_link(&path) {
+                let branch = read_head_branch(&verified.parent_gitdir.join("HEAD"));
+                (Some(verified.parent_repo), branch)
+            } else {
+                (None, None)
             };
             return ManagedWorktreeEntry {
                 id,
                 path,
                 base_dir,
                 kind: ManagedWorktreeKind::TaskIsolation,
-                source_dir: meta.as_ref().map(|record| record.source_dir.clone()),
-                branch: meta.as_ref().and_then(|record| record.branch.clone()),
+                source_dir,
+                branch,
                 reflink_status: meta.and_then(|record| record.reflink_status),
                 orphan_reason,
             };
         }
 
         // 2. Managed ReflinkCopy snapshot sandbox.
-        if workspace_subdir.is_dir()
-            && (baseline_git.is_dir()
+        if workspace_is_dir
+            && (baseline_git_is_dir
                 || meta
                     .as_ref()
                     .is_some_and(|record| record.kind == ManagedWorktreeKind::SnapshotSandbox))
         {
-            let source_dir = meta.as_ref().map(|record| record.source_dir.clone());
+            let source_dir = meta.as_ref().map(|record| {
+                canonicalize(&record.source_dir).unwrap_or_else(|_| record.source_dir.clone())
+            });
             let orphan_reason = match &source_dir {
                 Some(src) if !src.is_dir() => Some("source workspace missing".to_owned()),
                 None => Some("missing snapshot provenance metadata".to_owned()),
@@ -354,7 +434,9 @@ impl WorktreeManager {
 
         // 3. Linked Git worktree (`.git` pointer file).
         let dot_git = base_dir.join(".git");
-        if fs::symlink_metadata(&dot_git).is_ok_and(|stat| stat.is_file()) {
+        if fs::symlink_metadata(&dot_git)
+            .is_ok_and(|stat| !stat.file_type().is_symlink() && stat.is_file())
+        {
             return classify_git_worktree_entry(id, base_dir, &dot_git, meta.as_ref());
         }
 
@@ -495,6 +577,52 @@ fn classify_git_worktree_entry(
         reflink_status: None,
         orphan_reason,
     }
+}
+
+/// Verified parent repository and admin gitdir for a linked Git worktree directory.
+pub(crate) struct VerifiedWorktreeLink {
+    pub(crate) parent_repo: PathBuf,
+    pub(crate) parent_gitdir: PathBuf,
+}
+
+/// Inspect `worktree_dir/.git` and verify that it is a non-symlink regular file pointing to a
+/// real `<parent_repo>/.git/worktrees/<name>` directory whose `gitdir` back-pointer resolves back
+/// to `worktree_dir/.git`.
+pub(crate) fn verify_worktree_dir_link(worktree_dir: &Path) -> Option<VerifiedWorktreeLink> {
+    let wt_meta = fs::symlink_metadata(worktree_dir).ok()?;
+    if wt_meta.file_type().is_symlink() || !wt_meta.is_dir() {
+        return None;
+    }
+    let dot_git = worktree_dir.join(".git");
+    let contents = read_bounded_small_text(&dot_git, MAX_DOT_GIT_POINTER_BYTES).ok()?;
+    let gitdir_raw = contents.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("gitdir:")
+            .map(|rest| rest.trim().to_owned())
+    })?;
+    let parent_gitdir_path = if Path::new(&gitdir_raw).is_absolute() {
+        PathBuf::from(&gitdir_raw)
+    } else {
+        worktree_dir.join(&gitdir_raw)
+    };
+    let parent_repo = verify_git_worktree_link(&parent_gitdir_path, &dot_git)?;
+    let parent_gitdir = canonicalize(&parent_gitdir_path).ok()?;
+    Some(VerifiedWorktreeLink {
+        parent_repo,
+        parent_gitdir,
+    })
+}
+
+/// Verify that `worktree_dir` is a genuine linked Git worktree belonging to `expected_parent_repo`.
+pub(crate) fn verify_worktree_belongs_to_repo(
+    worktree_dir: &Path,
+    expected_parent_repo: &Path,
+) -> bool {
+    let Ok(canonical_expected) = canonicalize(expected_parent_repo) else {
+        return false;
+    };
+    verify_worktree_dir_link(worktree_dir)
+        .is_some_and(|link| link.parent_repo == canonical_expected)
 }
 
 /// Verify that `parent_gitdir_path` is a real linked-worktree admin directory directly under

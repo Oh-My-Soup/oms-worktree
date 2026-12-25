@@ -1,6 +1,6 @@
 # oms-worktree
 
-Opt-in managed Git worktree and CoW/reflink workspace isolation engine (`[P1-21]`) for [OMS](https://github.com/Oh-My-Soup/oms-next).
+Opt-in managed Git worktree and CoW/reflink workspace isolation engine for [OMS](https://github.com/Oh-My-Soup/oms-next).
 
 ## Capabilities
 

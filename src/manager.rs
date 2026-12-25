@@ -23,7 +23,7 @@ use crate::{
     copy::CopyLimits,
     error::WorktreeError,
     git::{DEFAULT_GIT_TIMEOUT, DEFAULT_MAX_GIT_OUTPUT_BYTES, GitRunner},
-    ownership::{read_meta_record_file, read_worktree_meta, write_worktree_meta},
+    ownership::{read_meta_record_file, write_worktree_meta},
     patch::DEFAULT_MAX_PATCH_BYTES,
     types::{
         BranchName, CommitSha, GitRef, IsolationRunId, ManagedWorktreeKind, MaterializedStrategy,
@@ -376,7 +376,7 @@ pub struct IsolatedWorkspace {
     pub created_at_ms: u64,
 }
 
-/// Managed Git and `CoW`/reflink worktree isolation engine (`[P1-21]`).
+/// Managed Git and `CoW`/reflink worktree isolation engine.
 ///
 /// All managed directories are strictly confined below [`Self::worktree_root`] using
 /// [`WorkspaceBoundary`]. Target-repository mutations (`capture_branch`, `apply_captured_patch`,
@@ -513,12 +513,19 @@ impl WorktreeManager {
         id: &WorktreeId,
     ) -> Result<Option<crate::ownership::WorktreeMetaRecord>, WorktreeError> {
         let path = self.meta_record_path(id);
-        if let Some(record) = read_meta_record_file(&path)? {
-            return Ok(Some(record));
+        let Some(record) = read_meta_record_file(&path)? else {
+            return Ok(None);
+        };
+        if record.worktree_id != *id {
+            return Err(WorktreeError::Metadata {
+                operation: "validate worktree provenance record",
+                reason: format!(
+                    "provenance record worktree_id `{}` does not match `{}`",
+                    record.worktree_id, id
+                ),
+            });
         }
-        // Fallback: check legacy/in-dir sidecar if present (also bounded and symlink-safe).
-        let base_dir = self.boundary.as_path().join(id.as_str());
-        read_worktree_meta(&base_dir)
+        Ok(Some(record))
     }
 
     pub(crate) fn delete_meta_record(&self, id: &WorktreeId) {
@@ -601,5 +608,34 @@ mod tests {
                 Err(WorktreeError::Io { .. })
             ));
         }
+
+        // Untrusted in-directory `.oms-worktree-meta.json` is never loaded as a fallback when
+        // `.oms-meta/<id>.json` is absent.
+        let forged_id = WorktreeId::parse("forged-in-dir").unwrap();
+        let forged_dir = manager.worktree_root().join(forged_id.as_str());
+        fs::create_dir_all(&forged_dir).unwrap();
+        let forged_record = WorktreeMetaRecord {
+            worktree_id: forged_id.clone(),
+            kind: ManagedWorktreeKind::GitWorktree,
+            source_dir: tmp.path().to_path_buf(),
+            branch: None,
+            base_commit: None,
+            baseline_tree: None,
+            created_at_ms: 2,
+            session_id: None,
+            run_id: None,
+            reflink_status: None,
+        };
+        write_worktree_meta(&forged_dir, &forged_record).unwrap();
+        assert_eq!(manager.load_meta_record(&forged_id).unwrap(), None);
+
+        // Provenance record with mismatched `worktree_id` fails closed.
+        let mismatch_id = WorktreeId::parse("mismatch-wt").unwrap();
+        let mismatch_path = manager.meta_record_path(&mismatch_id);
+        fs::write(&mismatch_path, serde_json::to_vec(&forged_record).unwrap()).unwrap();
+        assert!(matches!(
+            manager.load_meta_record(&mismatch_id),
+            Err(WorktreeError::Metadata { .. })
+        ));
     }
 }

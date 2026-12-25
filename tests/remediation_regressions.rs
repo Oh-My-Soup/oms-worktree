@@ -98,7 +98,7 @@ async fn patch_validation_blocks_symlink_mode_bypasses_smuggling_and_prefix_mism
     let wt_tmp = TempDir::new().unwrap();
     let manager = build_manager(wt_tmp.path());
 
-    // Issue 1: octal symlink mode variants and trailing whitespace are rejected fail-closed.
+    // Octal symlink mode variants and trailing whitespace are rejected fail-closed.
     for mode_line in [
         "new file mode 120777",
         "new file mode 0120000",
@@ -123,7 +123,7 @@ async fn patch_validation_blocks_symlink_mode_bypasses_smuggling_and_prefix_mism
         assert!(!repo_dir.join("evil").exists());
     }
 
-    // Issue 2(a): smuggled plain unified diff after a normal hunk is parsed and validated.
+    // Smuggled plain unified diff after a normal hunk is parsed and validated.
     let smuggled_evil = make_untrusted_patch(
         "diff --git a/README.md b/README.md\n\
          --- a/README.md\n\
@@ -199,7 +199,7 @@ async fn patch_validation_blocks_symlink_mode_bypasses_smuggling_and_prefix_mism
         .collect();
     assert_eq!(touched, vec!["ADDED.txt", "README.md"]);
 
-    // Issue 2(b): non-canonical `-p1` prefix like `+++ x/secret.txt` is rejected fail-closed.
+    // Non-canonical `-p1` prefix like `+++ x/secret.txt` is rejected fail-closed.
     let mismatch_prefix =
         make_untrusted_patch("--- /dev/null\n+++ x/secret.txt\n@@ -0,0 +1 @@\n+oops\n");
     assert!(matches!(
@@ -812,7 +812,7 @@ async fn session_switch_reflink_clean_source_preserves_untracked_dotenv_and_dirt
     );
     assert!(!outcome.record.path.join(".env").exists());
 
-    // Issue 7(g): `remove` with `force: false` must fail closed on a dirty `SnapshotSandbox`.
+    // `remove` with `force: false` must fail closed on a dirty `SnapshotSandbox`.
     let snap = manager
         .add(AddWorktreeRequest::for_snapshot(
             &repo_dir,
@@ -1023,22 +1023,36 @@ async fn hostile_core_worktree_config_is_blocked_across_add_status_isolation_and
         "must never be wiped or enumerated\n"
     );
 
-    // Included config files defining `core.worktree` are also blocked.
+    // Included config files defining `core.worktree` are also blocked. Use `git config -f` so
+    // Windows backslashes in `victim_dir` are escaped properly and Git exercises the
+    // `core.worktree` key match rather than failing with a config syntax error.
     let (_inc_repo_tmp, inc_repo) = create_test_git_repo();
     let inc_file = victim_tmp.path().join("extra.gitconfig");
-    fs::write(
-        &inc_file,
-        format!("[core]\n\tworktree = {}\n", victim_dir.display()),
-    )
-    .unwrap();
+    run_test_git(
+        &inc_repo,
+        &[
+            "config",
+            "-f",
+            inc_file.to_str().unwrap(),
+            "core.worktree",
+            victim_dir.to_str().unwrap(),
+        ],
+    );
     run_test_git(
         &inc_repo,
         &["config", "include.path", inc_file.to_str().unwrap()],
     );
-    assert!(matches!(
-        manager.status(&inc_repo, None, None).await,
-        Err(WorktreeError::UnsafeGitConfig { .. })
-    ));
+    let inc_err = manager
+        .status(&inc_repo, None, None)
+        .await
+        .expect_err("included core.worktree must be blocked");
+    assert!(
+        matches!(
+            &inc_err,
+            WorktreeError::UnsafeGitConfig { reason, .. } if reason.contains("core.worktree")
+        ),
+        "expected UnsafeGitConfig matching core.worktree, got: {inc_err}"
+    );
     assert_eq!(
         fs::read_to_string(&victim_file).unwrap(),
         "must never be wiped or enumerated\n"

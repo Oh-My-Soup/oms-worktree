@@ -14,6 +14,7 @@ mod synthetic;
 use std::{
     env,
     ffi::OsString,
+    fs,
     future::pending,
     io,
     path::{Path, PathBuf},
@@ -44,6 +45,10 @@ pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_GIT_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 
 const GIT_PROGRAM_NAME: &str = if cfg!(windows) { "git.exe" } else { "git" };
+
+/// Regex matching repo- or worktree-scoped Git config keys capable of code execution or working
+/// tree redirection (`CS-34`).
+const UNSAFE_GIT_CONFIG_REGEX: &str = r"^(filter\.|merge\..+\.driver$|core\.worktree$)";
 
 /// Safe Git `-c` overrides placed before the subcommand so hostile `.git/config` cannot run hooks,
 /// filesystem monitors, external diff programs, background GC, or GPG pinentry, host global
@@ -374,6 +379,17 @@ impl GitRunner {
         &self,
         dir: &Path,
     ) -> Result<(), WorktreeError> {
+        self.ensure_no_unsafe_repo_config_with_env(dir, &[]).await
+    }
+
+    /// Variant of [`Self::ensure_no_unsafe_repo_config`] accepting explicit environment overrides
+    /// (such as `GIT_CEILING_DIRECTORIES`) so the config check inspects the exact same repository
+    /// discovery scope as a subsequent Git command.
+    pub(crate) async fn ensure_no_unsafe_repo_config_with_env(
+        &self,
+        dir: &Path,
+        extra_env: &[(String, String)],
+    ) -> Result<(), WorktreeError> {
         let output = self
             .run_in_dir(
                 dir,
@@ -385,50 +401,57 @@ impl GitRunner {
                     "--null",
                     "--name-only",
                     "--get-regexp",
-                    r"^(filter\.|merge\..+\.driver$|core\.worktree$)",
+                    UNSAFE_GIT_CONFIG_REGEX,
                 ]),
-                &[],
+                extra_env,
                 None,
                 None,
             )
             .await?;
+        check_unsafe_config_output(dir, &output)
+    }
 
-        match output.exit_code {
-            Some(1) => Ok(()),
-            Some(0) => {
-                let raw = output.stdout.strip_suffix(&[0]).unwrap_or(&output.stdout);
-                let mut fields = raw.split(|byte| *byte == 0);
-                while let Some(scope) = fields.next() {
-                    if scope.is_empty() {
-                        break;
-                    }
-                    let key_bytes = fields.next().unwrap_or(b"<unknown>");
-                    if !matches!(scope, b"global" | b"system" | b"command") {
-                        let scope_str = String::from_utf8_lossy(scope);
-                        let key_str = String::from_utf8_lossy(key_bytes);
-                        return Err(WorktreeError::UnsafeGitConfig {
-                            path: dir.to_path_buf(),
-                            reason: format!(
-                                "repository defines `{key_str}` in `{scope_str}` config scope; \
-                                 repo-defined filters, merge drivers, and core.worktree overrides are blocked"
-                            ),
-                        });
-                    }
-                }
-                Ok(())
-            }
-            _ => {
-                let stderr = redact_sensitive_text(String::from_utf8_lossy(&output.stderr).trim());
-                Err(WorktreeError::UnsafeGitConfig {
-                    path: dir.to_path_buf(),
-                    reason: if stderr.is_empty() {
-                        "failed to inspect repository git config for unsafe settings".to_owned()
-                    } else {
-                        format!("failed to inspect repository git config: {stderr}")
-                    },
-                })
-            }
+    /// Fail closed if an explicit `--git-dir` (such as a snapshot sandbox's `baseline.git`) is a
+    /// symlink, is not a directory, or defines unsafe `filter.*`, `merge.*.driver`, or
+    /// `core.worktree` settings.
+    pub(crate) async fn ensure_no_unsafe_git_dir_config(
+        &self,
+        git_dir: &Path,
+    ) -> Result<(), WorktreeError> {
+        let meta = fs::symlink_metadata(git_dir).map_err(|source| WorktreeError::Io {
+            operation: "stat external git_dir",
+            source,
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(WorktreeError::SymlinkRejected {
+                path: git_dir.to_path_buf(),
+                reason: "external git_dir must not be a symlink".to_owned(),
+            });
         }
+        if !meta.is_dir() {
+            return Err(WorktreeError::UnsafeGitConfig {
+                path: git_dir.to_path_buf(),
+                reason: "external git_dir is not a directory".to_owned(),
+            });
+        }
+        let output = self
+            .run_with_git_dir(
+                git_dir,
+                None,
+                "config",
+                &os_args(&[
+                    "config",
+                    "--includes",
+                    "--show-scope",
+                    "--null",
+                    "--name-only",
+                    "--get-regexp",
+                    UNSAFE_GIT_CONFIG_REGEX,
+                ]),
+                GitRunOptions::default(),
+            )
+            .await?;
+        check_unsafe_config_output(git_dir, &output)
     }
 
     /// Inspect `dir` to determine whether it belongs to a non-bare Git repository.
@@ -776,6 +799,45 @@ pub(crate) fn ensure_success(
             exit_code: output.exit_code,
             stderr,
         })
+    }
+}
+
+fn check_unsafe_config_output(dir: &Path, output: &GitOutput) -> Result<(), WorktreeError> {
+    match output.exit_code {
+        Some(1) => Ok(()),
+        Some(0) => {
+            let raw = output.stdout.strip_suffix(&[0]).unwrap_or(&output.stdout);
+            let mut fields = raw.split(|byte| *byte == 0);
+            while let Some(scope) = fields.next() {
+                if scope.is_empty() {
+                    break;
+                }
+                let key_bytes = fields.next().unwrap_or(b"<unknown>");
+                if !matches!(scope, b"global" | b"system" | b"command") {
+                    let scope_str = String::from_utf8_lossy(scope);
+                    let key_str = String::from_utf8_lossy(key_bytes);
+                    return Err(WorktreeError::UnsafeGitConfig {
+                        path: dir.to_path_buf(),
+                        reason: format!(
+                            "repository defines `{key_str}` in `{scope_str}` config scope; \
+                             repo-defined filters, merge drivers, and core.worktree overrides are blocked"
+                        ),
+                    });
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            let stderr = redact_sensitive_text(String::from_utf8_lossy(&output.stderr).trim());
+            Err(WorktreeError::UnsafeGitConfig {
+                path: dir.to_path_buf(),
+                reason: if stderr.is_empty() {
+                    "failed to inspect repository git config for unsafe settings".to_owned()
+                } else {
+                    format!("failed to inspect repository git config: {stderr}")
+                },
+            })
+        }
     }
 }
 
