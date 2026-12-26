@@ -41,7 +41,7 @@ pub use error::{
 };
 pub use git::{DEFAULT_GIT_TIMEOUT, DEFAULT_MAX_GIT_OUTPUT_BYTES};
 pub use manager::{
-    AddWorktreeRequest, ClearFailure, ClearWorktreesOptions, ClearWorktreesReport,
+    AddWorktreeRequest, ClearFailure, ClearProtected, ClearWorktreesReport, ClearWorktreesRequest,
     DEFAULT_MAX_LISTED_WORKTREES, IsolatedRunRequest, IsolatedWorkspace,
     MAX_DISAMBIGUATION_ATTEMPTS, ManagedWorktree, ManagedWorktreeEntry, RemoveWorktreeReport,
     RemoveWorktreeRequest, WorktreeConfig, WorktreeManager, WorktreeStatus,

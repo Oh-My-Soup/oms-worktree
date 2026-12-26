@@ -32,13 +32,12 @@ const MAX_DOT_GIT_POINTER_BYTES: u64 = 4096;
 impl WorktreeManager {
     /// List managed worktrees and sandboxes under [`Self::worktree_root`], classifying live and
     /// orphaned entries. When `filter_source` is `Some`, returns only entries forked from that
-    /// canonical repository/workspace.
+    /// repository/workspace. Any checkout of a repository stands for the whole repository.
     pub fn list(
         &self,
         filter_source: Option<&Path>,
     ) -> Result<Vec<ManagedWorktreeEntry>, WorktreeError> {
-        let filter_canonical =
-            filter_source.map(|path| canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
+        let filter = filter_source.map(SourceIdentity::of);
 
         let read_dir = match fs::read_dir(self.worktree_root()) {
             Ok(iter) => iter,
@@ -85,14 +84,14 @@ impl WorktreeManager {
 
             let base_dir = canonicalize(&entry.path()).unwrap_or_else(|_| entry.path());
             let classified = self.classify_managed_dir(id, base_dir);
-            if let Some(expected_source) = &filter_canonical {
-                let matches_source = classified
+            let is_wanted = filter.as_ref().is_none_or(|wanted| {
+                classified
                     .source_dir
-                    .as_ref()
-                    .is_some_and(|src| src == expected_source);
-                if !matches_source {
-                    continue;
-                }
+                    .as_deref()
+                    .is_some_and(|source| wanted.matches(source))
+            });
+            if !is_wanted {
+                continue;
             }
             results.push(classified);
         }
@@ -493,11 +492,7 @@ fn classify_git_worktree_entry(
         }
     };
 
-    let Some(gitdir_raw) = contents.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("gitdir:")
-            .map(|rest| rest.trim().to_owned())
-    }) else {
+    let Some(gitdir_raw) = gitdir_pointer_target(&contents) else {
         return ManagedWorktreeEntry {
             id,
             path: base_dir.clone(),
@@ -512,23 +507,25 @@ fn classify_git_worktree_entry(
         };
     };
 
-    let parent_gitdir_path = if Path::new(&gitdir_raw).is_absolute() {
-        PathBuf::from(&gitdir_raw)
-    } else {
-        base_dir.join(&gitdir_raw)
-    };
-    let verified_parent_repo = verify_git_worktree_link(&parent_gitdir_path, dot_git);
+    let parent_gitdir_path = base_dir.join(gitdir_raw);
+    let verified_link = verify_git_worktree_link(&parent_gitdir_path, dot_git);
     let parent_gitdir = canonicalize(&parent_gitdir_path).unwrap_or(parent_gitdir_path);
 
     let (source_dir, branch, orphan_reason) = if let Some(record) = meta {
         // Trust OMS's protected `.oms-meta/<id>.json` provenance ahead of the mutable `.git`
         // pointer inside the worktree so tampering with `.git` cannot redirect `list`/`remove`
         // onto another repository or sibling worktree.
-        let trusted_source =
+        let recorded_source =
             canonicalize(&record.source_dir).unwrap_or_else(|_| record.source_dir.clone());
-        let pointer_matches_provenance = verified_parent_repo
-            .as_deref()
-            .is_some_and(|verified| verified == trusted_source.as_path());
+        // The recorded directory can be gone while the repository lives on: it was moved and
+        // repaired, or it was another worktree of a bare repository.
+        let trusted_source = match &verified_link {
+            Some(link) if !recorded_source.is_dir() => link.parent_repo.clone(),
+            _ => recorded_source,
+        };
+        let pointer_matches_provenance = verified_link
+            .as_ref()
+            .is_some_and(|link| git_common_dir(&trusted_source).as_ref() == Some(&link.common_dir));
 
         let branch = if pointer_matches_provenance {
             read_head_branch(&parent_gitdir.join("HEAD")).or_else(|| record.branch.clone())
@@ -550,12 +547,12 @@ fn classify_git_worktree_entry(
         };
 
         (Some(trusted_source), branch, orphan_reason)
-    } else if let Some(verified_repo) = verified_parent_repo {
+    } else if let Some(link) = verified_link {
         let branch = read_head_branch(&parent_gitdir.join("HEAD"));
-        (Some(verified_repo), branch, None)
+        (Some(link.parent_repo), branch, None)
     } else {
         // Never attribute an unverified `.git` pointer (missing `.oms-meta` and failing
-        // `<repo>/.git/worktrees` parentage or `<parent_gitdir>/gitdir` back-pointer verification)
+        // `<git dir>/worktrees` parentage or `<parent_gitdir>/gitdir` back-pointer verification)
         // to an external repository, so `list` and `remove` cannot mutate unrelated repos.
         (
             None,
@@ -581,12 +578,69 @@ fn classify_git_worktree_entry(
 
 /// Verified parent repository and admin gitdir for a linked Git worktree directory.
 pub(crate) struct VerifiedWorktreeLink {
+    /// Main checkout, or the Git directory itself if the repository is bare.
     pub(crate) parent_repo: PathBuf,
     pub(crate) parent_gitdir: PathBuf,
+    /// Git directory that all worktrees of the repository share.
+    common_dir: PathBuf,
+}
+
+/// Identifies the workspace that entries were forked from. Every checkout of one Git repository
+/// has the same identity.
+pub(crate) struct SourceIdentity {
+    canonical: PathBuf,
+    common_dir: Option<PathBuf>,
+}
+
+impl SourceIdentity {
+    pub(crate) fn of(source: &Path) -> Self {
+        Self {
+            canonical: canonicalize(source).unwrap_or_else(|_| source.to_path_buf()),
+            common_dir: git_common_dir(source),
+        }
+    }
+
+    pub(crate) fn matches(&self, other: &Path) -> bool {
+        self.canonical == other
+            || (self.common_dir.is_some() && self.common_dir == git_common_dir(other))
+    }
+}
+
+/// Git directory shared by all worktrees of the repository that has a checkout at `dir`, or that
+/// is the bare repository `dir`.
+fn git_common_dir(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    if dot_git.is_dir() {
+        return canonicalize(&dot_git).ok();
+    }
+    if !dot_git.is_file() {
+        return is_git_directory(dir)
+            .then(|| canonicalize(dir).ok())
+            .flatten();
+    }
+
+    let contents = read_bounded_small_text(&dot_git, MAX_DOT_GIT_POINTER_BYTES).ok()?;
+    let git_dir = dir.join(gitdir_pointer_target(&contents)?);
+    match read_bounded_small_text(&git_dir.join("commondir"), MAX_DOT_GIT_POINTER_BYTES) {
+        Ok(common) => canonicalize(&git_dir.join(common.trim())).ok(),
+        // The Git directory of a main checkout, only stored elsewhere.
+        Err(_) => canonicalize(&git_dir).ok(),
+    }
+}
+
+fn is_git_directory(dir: &Path) -> bool {
+    dir.join("HEAD").is_file() && dir.join("objects").is_dir()
+}
+
+fn gitdir_pointer_target(contents: &str) -> Option<&str> {
+    contents
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))
+        .map(str::trim)
 }
 
 /// Inspect `worktree_dir/.git` and verify that it is a non-symlink regular file pointing to a
-/// real `<parent_repo>/.git/worktrees/<name>` directory whose `gitdir` back-pointer resolves back
+/// real `<git dir>/worktrees/<name>` directory whose `gitdir` back-pointer resolves back
 /// to `worktree_dir/.git`.
 pub(crate) fn verify_worktree_dir_link(worktree_dir: &Path) -> Option<VerifiedWorktreeLink> {
     let wt_meta = fs::symlink_metadata(worktree_dir).ok()?;
@@ -595,22 +649,8 @@ pub(crate) fn verify_worktree_dir_link(worktree_dir: &Path) -> Option<VerifiedWo
     }
     let dot_git = worktree_dir.join(".git");
     let contents = read_bounded_small_text(&dot_git, MAX_DOT_GIT_POINTER_BYTES).ok()?;
-    let gitdir_raw = contents.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix("gitdir:")
-            .map(|rest| rest.trim().to_owned())
-    })?;
-    let parent_gitdir_path = if Path::new(&gitdir_raw).is_absolute() {
-        PathBuf::from(&gitdir_raw)
-    } else {
-        worktree_dir.join(&gitdir_raw)
-    };
-    let parent_repo = verify_git_worktree_link(&parent_gitdir_path, &dot_git)?;
-    let parent_gitdir = canonicalize(&parent_gitdir_path).ok()?;
-    Some(VerifiedWorktreeLink {
-        parent_repo,
-        parent_gitdir,
-    })
+    let parent_gitdir_path = worktree_dir.join(gitdir_pointer_target(&contents)?);
+    verify_git_worktree_link(&parent_gitdir_path, &dot_git)
 }
 
 /// Verify that `worktree_dir` is a genuine linked Git worktree belonging to `expected_parent_repo`.
@@ -618,16 +658,17 @@ pub(crate) fn verify_worktree_belongs_to_repo(
     worktree_dir: &Path,
     expected_parent_repo: &Path,
 ) -> bool {
-    let Ok(canonical_expected) = canonicalize(expected_parent_repo) else {
-        return false;
-    };
     verify_worktree_dir_link(worktree_dir)
-        .is_some_and(|link| link.parent_repo == canonical_expected)
+        .is_some_and(|link| git_common_dir(expected_parent_repo).as_ref() == Some(&link.common_dir))
 }
 
-/// Verify that `parent_gitdir_path` is a real linked-worktree admin directory directly under
-/// `<repo>/.git/worktrees/` whose `gitdir` back-pointer resolves back to `dot_git`.
-fn verify_git_worktree_link(parent_gitdir_path: &Path, dot_git: &Path) -> Option<PathBuf> {
+/// Verify that `parent_gitdir_path` is a real linked-worktree admin directory directly under the
+/// `worktrees` directory of a repository, whose `gitdir` back-pointer resolves back to `dot_git`.
+/// The repository can be bare, so its Git directory can have any name.
+fn verify_git_worktree_link(
+    parent_gitdir_path: &Path,
+    dot_git: &Path,
+) -> Option<VerifiedWorktreeLink> {
     let raw_meta = fs::symlink_metadata(parent_gitdir_path).ok()?;
     if raw_meta.file_type().is_symlink() || !raw_meta.is_dir() {
         return None;
@@ -637,21 +678,15 @@ fn verify_git_worktree_link(parent_gitdir_path: &Path, dot_git: &Path) -> Option
     if worktrees_dir.file_name() != Some(OsStr::new("worktrees")) {
         return None;
     }
-    let repo_dot_git = worktrees_dir.parent()?;
-    if repo_dot_git.file_name() != Some(OsStr::new(".git")) {
+    let common_dir = worktrees_dir.parent()?;
+    if !is_git_directory(common_dir) {
         return None;
     }
-    let repo_dot_git_meta = fs::symlink_metadata(repo_dot_git).ok()?;
-    if repo_dot_git_meta.file_type().is_symlink() || !repo_dot_git_meta.is_dir() {
-        return None;
-    }
-    let parent_repo = repo_dot_git.parent()?;
-    if !parent_repo.is_dir() {
-        return None;
-    }
-    let expected_worktrees = canonicalize(&parent_repo.join(".git").join("worktrees")).ok()?;
-    let actual_worktrees = canonicalize(worktrees_dir).ok()?;
-    if actual_worktrees != expected_worktrees {
+
+    let common_raw =
+        read_bounded_small_text(&parent_gitdir.join("commondir"), MAX_DOT_GIT_POINTER_BYTES)
+            .ok()?;
+    if canonicalize(&parent_gitdir.join(common_raw.trim())).ok()? != common_dir {
         return None;
     }
 
@@ -661,18 +696,21 @@ fn verify_git_worktree_link(parent_gitdir_path: &Path, dot_git: &Path) -> Option
     if back_trimmed.is_empty() {
         return None;
     }
-    let back_path = if Path::new(back_trimmed).is_absolute() {
-        PathBuf::from(back_trimmed)
-    } else {
-        parent_gitdir.join(back_trimmed)
-    };
-    let canonical_back = canonicalize(&back_path).ok()?;
-    let canonical_dot_git = canonicalize(dot_git).ok()?;
-    if canonical_back != canonical_dot_git {
+    let canonical_back = canonicalize(&parent_gitdir.join(back_trimmed)).ok()?;
+    if canonical_back != canonicalize(dot_git).ok()? {
         return None;
     }
 
-    Some(canonicalize(parent_repo).unwrap_or_else(|_| parent_repo.to_path_buf()))
+    let parent_repo = if common_dir.file_name() == Some(OsStr::new(".git")) {
+        common_dir.parent()?
+    } else {
+        common_dir
+    };
+    Some(VerifiedWorktreeLink {
+        parent_repo: parent_repo.to_path_buf(),
+        common_dir: common_dir.to_path_buf(),
+        parent_gitdir,
+    })
 }
 
 fn read_head_branch(head_path: &Path) -> Option<BranchName> {

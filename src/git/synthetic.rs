@@ -11,7 +11,10 @@ use std::{
 
 use oms_platform_user::canonicalize;
 
-use super::{GitOutput, GitRunOptions, GitRunner, SAFE_GIT_CONFIG_ARGS, ensure_success, os_args};
+use super::{
+    GitOutput, GitRunOptions, GitRunner, ensure_success, os_args, private_store_args,
+    private_store_env,
+};
 use crate::{error::WorktreeError, types::CommitSha};
 
 /// Monotonic sequence counter to disambiguate temporary `GIT_INDEX_FILE` paths (`CS-21`).
@@ -44,14 +47,12 @@ impl GitRunner {
         &self,
         git_dir: &Path,
     ) -> Result<(), WorktreeError> {
-        let mut args: Vec<OsString> =
-            Vec::with_capacity(SAFE_GIT_CONFIG_ARGS.len().saturating_add(4));
-        for setting in SAFE_GIT_CONFIG_ARGS {
-            args.push(OsString::from(setting));
-        }
+        let mut args: Vec<OsString> = private_store_args().collect();
         args.extend(os_args(&["init", "--bare", "--quiet"]));
         args.push(git_dir.as_os_str().to_os_string());
-        let output = self.run_raw("init", &args, &[], None, None).await?;
+        let output = self
+            .run_raw("init", &args, &private_store_env(), None, None)
+            .await?;
         ensure_success("init", output)?;
         Ok(())
     }
@@ -468,7 +469,13 @@ impl GitRunner {
             }
         }
 
-        let mut args = os_args(&["apply", "-p1", "--whitespace=nowarn"]);
+        // Outside a repository nothing says that `core.autocrlf` of the user is meant for the files.
+        let mut args = if probe.success {
+            Vec::new()
+        } else {
+            os_args(&["-c", "core.autocrlf=false"])
+        };
+        args.extend(os_args(&["apply", "-p1", "--whitespace=nowarn"]));
         if reverse {
             args.push(OsString::from("--reverse"));
         }

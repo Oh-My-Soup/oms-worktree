@@ -1,5 +1,4 @@
-//! Managed Git & snapshot worktree mutating lifecycle (`add`, `remove`, `clear`) and slot
-//! allocation.
+//! Managed Git & snapshot worktree mutating lifecycle (`add`, `remove`) and slot allocation.
 
 use std::{
     collections::BTreeSet,
@@ -15,9 +14,8 @@ use crate::{
     error::WorktreeError,
     git::{PorcelainWorktree, RepoInfo, os_args},
     manager::{
-        AddWorktreeRequest, ClearFailure, ClearWorktreesOptions, ClearWorktreesReport,
-        MAX_DISAMBIGUATION_ATTEMPTS, ManagedWorktree, RemoveWorktreeReport, RemoveWorktreeRequest,
-        WorktreeManager, inspect::verify_worktree_belongs_to_repo,
+        AddWorktreeRequest, MAX_DISAMBIGUATION_ATTEMPTS, ManagedWorktree, RemoveWorktreeReport,
+        RemoveWorktreeRequest, WorktreeManager, inspect::verify_worktree_belongs_to_repo,
     },
     ownership::{SANDBOX_BASELINE_GIT_DIRNAME, SANDBOX_WORKSPACE_DIRNAME, WorktreeMetaRecord},
     sanitize::{hash_path_prefix, sanitize_branch_to_slug, sanitize_raw_slug},
@@ -129,11 +127,6 @@ impl WorktreeManager {
                     let _guard = lock.lock().await;
                     self.git.ensure_no_unsafe_repo_config(parent_repo).await?;
 
-                    let verified_linked_worktree =
-                        self.boundary.resolve(&entry.path).is_ok_and(|resolved| {
-                            verify_worktree_belongs_to_repo(&resolved.absolute, parent_repo)
-                        });
-
                     let branch_moved = if let Some(branch) = entry.branch.as_ref() {
                         if let Some(base_sha) =
                             meta.as_ref().and_then(|record| record.base_commit.as_ref())
@@ -153,48 +146,9 @@ impl WorktreeManager {
                         false
                     };
 
-                    if verified_linked_worktree {
-                        // Also inspect the linked worktree's own `config.worktree` scope when
-                        // `extensions.worktreeConfig = true` before running `git worktree remove`.
-                        self.git.ensure_no_unsafe_repo_config(&entry.path).await?;
-
-                        let mut rm_args = os_args(&["worktree", "remove"]);
-                        if request.force {
-                            rm_args.push(OsString::from("--force"));
-                        }
-                        rm_args.push(OsString::from("--"));
-                        rm_args.push(entry.path.as_os_str().to_os_string());
-
-                        let rm_res = self
-                            .git
-                            .run_in_dir(parent_repo, "worktree remove", &rm_args, &[], None, None)
-                            .await?;
-                        if !rm_res.success && !request.force {
-                            crate::git::ensure_success("worktree remove", rm_res)?;
-                        }
-                    } else if !request.force {
-                        return Err(WorktreeError::InvalidInput {
-                            field: "worktree_id",
-                            reason: format!(
-                                "worktree `{}` has an unverified or tampered `.git` link; pass force=true to remove",
-                                request.id
-                            ),
-                        });
-                    }
-
+                    self.delete_linked_worktree(&request, parent_repo, &entry.path)
+                        .await?;
                     remove_dir_confined(&contained.absolute, &self.boundary)?;
-
-                    let _prune = self
-                        .git
-                        .run_in_dir(
-                            parent_repo,
-                            "worktree prune",
-                            &os_args(&["worktree", "prune"]),
-                            &[],
-                            None,
-                            None,
-                        )
-                        .await;
 
                     if let Some(branch) = &entry.branch {
                         if request.delete_branch && (!branch_moved || request.force_delete_branch) {
@@ -276,44 +230,67 @@ impl WorktreeManager {
         })
     }
 
-    /// Clear orphaned (or all, when `include_live: true`) managed worktrees under
-    /// [`Self::worktree_root`]. Supports non-destructive `dry_run: true`.
-    pub async fn clear(
+    /// Delete the linked worktree at `worktree_path` if its link is genuine and nothing in it would
+    /// be lost, or in any case with `force`.
+    async fn delete_linked_worktree(
         &self,
-        options: ClearWorktreesOptions,
-    ) -> Result<ClearWorktreesReport, WorktreeError> {
-        let entries = self.list(None)?;
-        let mut report = ClearWorktreesReport::default();
-
-        for entry in entries {
-            let should_remove = options.include_live || entry.is_orphaned();
-            if !should_remove {
-                report.kept.push(entry.id);
-                continue;
-            }
-            if options.dry_run {
-                report.would_remove.push(entry.id);
-                continue;
-            }
-            match self
-                .remove(RemoveWorktreeRequest {
-                    id: entry.id.clone(),
-                    force: true,
-                    delete_branch: false,
-                    force_delete_branch: false,
-                })
-                .await
-            {
-                Ok(_) => report.removed.push(entry.id),
-                Err(err) => report.failed.push(ClearFailure {
-                    id: entry.id,
-                    path: entry.path,
-                    error: err.to_string(),
-                }),
-            }
+        request: &RemoveWorktreeRequest,
+        parent_repo: &Path,
+        worktree_path: &Path,
+    ) -> Result<(), WorktreeError> {
+        let is_verified = self
+            .boundary
+            .resolve(worktree_path)
+            .is_ok_and(|resolved| verify_worktree_belongs_to_repo(&resolved.absolute, parent_repo));
+        if !is_verified && !request.force {
+            return Err(WorktreeError::InvalidInput {
+                field: "worktree_id",
+                reason: format!(
+                    "worktree `{}` has an unverified or tampered `.git` link; pass force=true to remove",
+                    request.id
+                ),
+            });
         }
 
-        Ok(report)
+        if is_verified {
+            // The worktree can have a `config.worktree` of its own when
+            // `extensions.worktreeConfig = true`.
+            self.git.ensure_no_unsafe_repo_config(worktree_path).await?;
+        }
+
+        if !request.force {
+            // Git decides whether anything would be lost.
+            let mut args = os_args(&["worktree", "remove", "--"]);
+            args.push(worktree_path.as_os_str().to_os_string());
+            self.git
+                .for_working_tree()
+                .run_checked(parent_repo, "worktree remove", &args, &[], None, None)
+                .await?;
+        }
+
+        self.discard_linked_worktree(parent_repo, worktree_path)
+            .await
+    }
+
+    /// Delete `worktree_path` and make its repository forget it.
+    ///
+    /// `git worktree prune` would also drop the records of all other worktrees that are missing
+    /// right now, for example on a drive that is not connected.
+    pub(crate) async fn discard_linked_worktree(
+        &self,
+        repo_dir: &Path,
+        worktree_path: &Path,
+    ) -> Result<(), WorktreeError> {
+        remove_dir_confined(worktree_path, &self.boundary)?;
+
+        let mut args = os_args(&["worktree", "remove", "--force", "--force", "--"]);
+        args.push(worktree_path.as_os_str().to_os_string());
+        // Fails if there is no record (any more), and a stale record does no harm.
+        let _forgotten = self
+            .git
+            .run_in_dir(repo_dir, "worktree remove", &args, &[], None, None)
+            .await;
+        Ok(())
     }
 
     async fn add_git_worktree(
@@ -378,6 +355,19 @@ impl WorktreeManager {
         let (worktree_id, worktree_path) =
             self.allocate_worktree_slot(&slug, &repo.primary_root, &existing)?;
 
+        // Creating the worktree also creates or resets the branch, which a failure must undo.
+        let changed_branch = match &request.checkout_mode {
+            WorktreeCheckoutMode::CreateBranch { branch, .. } => {
+                let full_ref = branch.full_ref();
+                let previous = self
+                    .git
+                    .resolve_ref_optional(&repo.repo_root, &full_ref)
+                    .await?;
+                Some((full_ref, previous))
+            }
+            WorktreeCheckoutMode::ExistingBranch { .. } | WorktreeCheckoutMode::Detached => None,
+        };
+
         let mut args = os_args(&["worktree", "add"]);
         let (branch_attached, detached) = match &request.checkout_mode {
             WorktreeCheckoutMode::Detached => {
@@ -406,38 +396,6 @@ impl WorktreeManager {
             }
         };
 
-        self.git
-            .run_checked(&repo.repo_root, "worktree add", &args, &[], None, None)
-            .await?;
-
-        let canonical_wt = canonicalize(&worktree_path).unwrap_or(worktree_path);
-
-        if !carried_patch.trim().is_empty() {
-            let apply_out = self
-                .git
-                .run_apply(&canonical_wt, carried_patch.as_bytes(), false, false)
-                .await?;
-            if !apply_out.success {
-                let _cleanup_wt = self
-                    .git
-                    .run_in_dir(
-                        &repo.repo_root,
-                        "worktree remove",
-                        &[
-                            OsString::from("worktree"),
-                            OsString::from("remove"),
-                            OsString::from("--force"),
-                            canonical_wt.as_os_str().to_os_string(),
-                        ],
-                        &[],
-                        None,
-                        None,
-                    )
-                    .await;
-                crate::git::ensure_success("apply carried changes", apply_out)?;
-            }
-        }
-
         let meta = WorktreeMetaRecord {
             worktree_id: worktree_id.clone(),
             kind: ManagedWorktreeKind::GitWorktree,
@@ -450,7 +408,15 @@ impl WorktreeManager {
             run_id: None,
             reflink_status: None,
         };
-        self.save_meta_record(&meta)?;
+        let materialized = self
+            .materialize_git_worktree(&repo, &args, &worktree_path, &carried_patch, &meta)
+            .await;
+        if let Err(error) = materialized {
+            self.undo_worktree_add(&repo, &worktree_path, changed_branch, &base_commit)
+                .await;
+            return Err(error);
+        }
+        let canonical_wt = canonicalize(&worktree_path).unwrap_or(worktree_path);
 
         Ok(ManagedWorktree {
             id: worktree_id,
@@ -466,6 +432,56 @@ impl WorktreeManager {
             created_at_ms,
             session_id: request.session_id,
         })
+    }
+
+    /// Check the worktree out, carry the changes over, and record where it came from.
+    async fn materialize_git_worktree(
+        &self,
+        repo: &RepoInfo,
+        add_args: &[OsString],
+        worktree_path: &Path,
+        carried_patch: &str,
+        meta: &WorktreeMetaRecord,
+    ) -> Result<(), WorktreeError> {
+        self.git
+            .for_working_tree()
+            .run_checked(&repo.repo_root, "worktree add", add_args, &[], None, None)
+            .await?;
+        if !carried_patch.trim().is_empty() {
+            let applied = self
+                .git
+                .run_apply(worktree_path, carried_patch.as_bytes(), false, false)
+                .await?;
+            crate::git::ensure_success("apply carried changes", applied)?;
+        }
+        self.save_meta_record(meta)
+    }
+
+    /// Remove what a failed `git worktree add` left behind, so that the next try can succeed.
+    /// Best effort, because the caller reports the failure that led here.
+    async fn undo_worktree_add(
+        &self,
+        repo: &RepoInfo,
+        worktree_path: &Path,
+        changed_branch: Option<(String, Option<CommitSha>)>,
+        base_commit: &CommitSha,
+    ) {
+        let _discarded = self
+            .discard_linked_worktree(&repo.repo_root, worktree_path)
+            .await;
+        let Some((full_ref, previous)) = changed_branch else {
+            return;
+        };
+
+        // Both forms do nothing unless the branch still is where `git worktree add` put it.
+        let args = match &previous {
+            Some(tip) => os_args(&["update-ref", &full_ref, tip.as_str(), base_commit.as_str()]),
+            None => os_args(&["update-ref", "-d", &full_ref, base_commit.as_str()]),
+        };
+        let _restored = self
+            .git
+            .run_in_dir(&repo.repo_root, "update-ref", &args, &[], None, None)
+            .await;
     }
 
     async fn add_reflink_sandbox(

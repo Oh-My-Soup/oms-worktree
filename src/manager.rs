@@ -1,5 +1,6 @@
 //! Managed Git and `CoW`/reflink worktree engine (`WorktreeManager`) and configuration.
 
+mod clear;
 mod inspect;
 mod isolation;
 mod lifecycle;
@@ -186,7 +187,8 @@ pub struct ManagedWorktreeEntry {
     /// `CoW` reflink status for snapshot/isolation copies when recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reflink_status: Option<ReflinkStatus>,
-    /// When `Some`, this entry is unhealthy/orphaned and eligible for default `clear()`.
+    /// When `Some`, this entry is unhealthy/orphaned. [`WorktreeManager::clear_worktrees`] considers
+    /// it without `include_live`, but keeps it if removing it could lose work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orphan_reason: Option<String>,
 }
@@ -239,17 +241,33 @@ pub struct RemoveWorktreeReport {
     pub kept_branch: Option<BranchName>,
 }
 
-/// Options for [`WorktreeManager::clear`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct ClearWorktreesOptions {
-    /// When `false` (default), removes only orphaned entries. When `true`, removes all managed
-    /// entries under `worktree_root`, including live ones.
+/// Request for [`WorktreeManager::clear_worktrees`]. The default considers only orphaned entries
+/// and removes nothing that could be missed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClearWorktreesRequest {
+    /// Repository or workspace whose entries to remove, in addition to empty directories. `None`
+    /// stands for all of them, which takes effect only with `force`.
+    pub source_dir: Option<PathBuf>,
+    /// Also remove live entries instead of only orphaned ones.
     pub include_live: bool,
-    /// When `true`, reports which entries would be removed without mutating the filesystem.
+    /// Report what would be removed without changing anything.
     pub dry_run: bool,
+    /// Remove entries even if they have changes, cannot be checked, or are in use.
+    pub force: bool,
 }
 
-/// Failure record for an individual worktree during [`WorktreeManager::clear`].
+/// Entry that [`WorktreeManager::clear_worktrees`] kept although it matched the request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClearProtected {
+    /// Entry identifier.
+    pub id: WorktreeId,
+    /// Path of the entry.
+    pub path: PathBuf,
+    /// Why removing it could lose work.
+    pub reason: String,
+}
+
+/// Failure record for an individual worktree during [`WorktreeManager::clear_worktrees`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClearFailure {
     /// Entry identifier that failed to clear.
@@ -260,13 +278,16 @@ pub struct ClearFailure {
     pub error: String,
 }
 
-/// Report returned by [`WorktreeManager::clear`].
+/// Report returned by [`WorktreeManager::clear_worktrees`].
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ClearWorktreesReport {
     /// Worktrees removed on disk.
     pub removed: Vec<WorktreeId>,
-    /// Worktrees kept untouched.
+    /// Worktrees kept untouched, including those in `protected`.
     pub kept: Vec<WorktreeId>,
+    /// Worktrees that matched the request but could lose work, and why.
+    #[serde(default)]
+    pub protected: Vec<ClearProtected>,
     /// Worktrees that would be removed (populated when `dry_run: true`).
     pub would_remove: Vec<WorktreeId>,
     /// Per-entry failures encountered during removal.

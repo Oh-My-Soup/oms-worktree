@@ -20,7 +20,7 @@ use oms_platform_user::canonicalize;
 use oms_sdk::FixedClock;
 use oms_worktree::{
     AddWorktreeRequest, ApplyPatchOptions, BranchName, CaptureBranchOptions, CapturePatchOptions,
-    CapturedBranchOutcome, CapturedPatch, ClearWorktreesOptions, CopyLimits, GitRef,
+    CapturedBranchOutcome, CapturedPatch, ClearWorktreesRequest, CopyLimits, GitRef,
     ISOLATION_OWNER_FILENAME, IsolatedRunRequest, IsolationOwnerRecord, IsolationRunId,
     ManagedWorktreeKind, MaterializedStrategy, PatchApplyStatus, PatchCheckOutcome,
     RemoveWorktreeRequest, SessionSwitchRequest, SessionWorktreeTracker, WorktreeCheckoutMode,
@@ -189,11 +189,12 @@ async fn git_worktree_add_list_status_remove_and_clear_lifecycle() {
         .expect("list filtered by repo");
     assert_eq!(filtered.len(), 2);
 
-    // `clear --dry-run` reports ONLY the 3 orphans and touches nothing.
+    // A forced dry run reports ONLY the 3 orphans and touches nothing.
     let dry_report = manager
-        .clear(ClearWorktreesOptions {
-            include_live: false,
+        .clear_worktrees(ClearWorktreesRequest {
             dry_run: true,
+            force: true,
+            ..ClearWorktreesRequest::default()
         })
         .await
         .expect("dry-run clear");
@@ -202,11 +203,11 @@ async fn git_worktree_add_list_status_remove_and_clear_lifecycle() {
     assert_eq!(dry_report.removed.len(), 0);
     assert!(stray_dir.exists());
 
-    // Real orphan `clear` removes the 3 orphans and preserves the 2 live Git worktrees.
+    // The real run removes the 3 orphans and preserves the 2 live Git worktrees.
     let clear_report = manager
-        .clear(ClearWorktreesOptions {
-            include_live: false,
-            dry_run: false,
+        .clear_worktrees(ClearWorktreesRequest {
+            force: true,
+            ..ClearWorktreesRequest::default()
         })
         .await
         .expect("orphan clear");
@@ -358,9 +359,10 @@ async fn flag_injection_and_path_traversal_are_refused_with_positive_controls() 
 
     // Clear all including live worktree.
     let cleared = manager
-        .clear(ClearWorktreesOptions {
+        .clear_worktrees(ClearWorktreesRequest {
+            source_dir: Some(repo_dir),
             include_live: true,
-            dry_run: false,
+            ..ClearWorktreesRequest::default()
         })
         .await
         .unwrap();
@@ -389,9 +391,9 @@ async fn subagent_isolated_edit_captures_patch_checks_dry_run_applies_and_captur
     assert_eq!(listed[0].kind, ManagedWorktreeKind::TaskIsolation);
     assert!(!listed[0].is_orphaned());
     let orphan_clear = manager
-        .clear(ClearWorktreesOptions {
-            include_live: false,
-            dry_run: false,
+        .clear_worktrees(ClearWorktreesRequest {
+            force: true,
+            ..ClearWorktreesRequest::default()
         })
         .await
         .unwrap();

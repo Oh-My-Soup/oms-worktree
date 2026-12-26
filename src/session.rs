@@ -212,14 +212,19 @@ impl SessionWorktreeTracker {
         add_req.keep_changes = request.keep_changes;
         add_req.session_id = Some(self.session_id);
 
+        let wants_clean_source =
+            request.clean_source && request.keep_changes && source_cwd.join(".git").exists();
+        let carried_state = if wants_clean_source {
+            Some(manager.status(&source_cwd, None, None).await?.fingerprint)
+        } else {
+            None
+        };
+
         let created = manager.add(add_req).await?;
 
-        let (source_cleaned, source_clean_warning) = if request.clean_source
-            && request.keep_changes
-            && source_cwd.join(".git").exists()
-        {
+        let (source_cleaned, source_clean_warning) = if let Some(carried_state) = carried_state {
             if matches!(created.strategy, MaterializedStrategy::GitWorktree { .. }) {
-                clean_source_checkout(manager, &source_cwd).await
+                clean_source_checkout(manager, &source_cwd, &carried_state).await
             } else {
                 (
                         false,
@@ -511,14 +516,24 @@ fn civil_from_days(days_since_unix_epoch: u64) -> Result<(i64, u32, u32), Worktr
     Ok((year, month, day))
 }
 
+/// Reset `source_cwd`, whose changes were carried over when its fingerprint was `carried_state`.
 async fn clean_source_checkout(
     manager: &WorktreeManager,
     source_cwd: &Path,
+    carried_state: &ContentDigest,
 ) -> (bool, Option<String>) {
     let lock = manager.repo_lock(source_cwd);
     let _guard = lock.lock().await;
     if let Err(err) = manager.git.discover_repo(source_cwd).await {
         return (false, Some(sanitize_terminal_text(&err.to_string())));
+    }
+    match manager.status(source_cwd, None, None).await {
+        Ok(status) if &status.fingerprint == carried_state => {}
+        Ok(_) => {
+            let warning = "did not clean the source checkout because it changed meanwhile";
+            return (false, Some(warning.to_owned()));
+        }
+        Err(err) => return (false, Some(sanitize_terminal_text(&err.to_string()))),
     }
     let reset = manager
         .git

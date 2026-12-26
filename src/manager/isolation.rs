@@ -31,7 +31,7 @@ impl WorktreeManager {
     /// Materialize an isolated workspace for a subagent run (`isolated: true`).
     ///
     /// Writes the process ownership marker BEFORE creating the workspace so a concurrent
-    /// [`Self::clear`] sweep never deletes an active subagent's sandbox. Captures the exact
+    /// [`Self::clear_worktrees`] sweep never deletes an active subagent's sandbox. Captures the exact
     /// baseline tree OID after materialization so [`Self::capture_patch`] and
     /// [`Self::capture_branch`] capture ONLY edits made inside the isolated run.
     pub async fn prepare_isolated_run(
@@ -555,35 +555,9 @@ impl WorktreeManager {
                 self.git
                     .ensure_no_unsafe_repo_config(&contained_workspace.absolute)
                     .await?;
-                let _rm = self
-                    .git
-                    .run_in_dir(
-                        &workspace.source_dir,
-                        "worktree remove",
-                        &[
-                            OsString::from("worktree"),
-                            OsString::from("remove"),
-                            OsString::from("--force"),
-                            OsString::from("--"),
-                            contained_workspace.absolute.as_os_str().to_os_string(),
-                        ],
-                        &[],
-                        None,
-                        None,
-                    )
-                    .await;
             }
-            let _prune = self
-                .git
-                .run_in_dir(
-                    &workspace.source_dir,
-                    "worktree prune",
-                    &os_args(&["worktree", "prune"]),
-                    &[],
-                    None,
-                    None,
-                )
-                .await;
+            self.discard_linked_worktree(&workspace.source_dir, &contained_workspace.absolute)
+                .await?;
         }
         remove_dir_confined(&contained_base.absolute, &self.boundary)?;
         self.delete_meta_record(&workspace.worktree_id);
@@ -642,9 +616,13 @@ impl WorktreeManager {
         ];
         if let Err(err) = self
             .git
+            .for_working_tree()
             .run_checked(&repo.repo_root, "worktree add", &add_args, &[], None, None)
             .await
         {
+            let _discarded = self
+                .discard_linked_worktree(&repo.repo_root, &workspace_dir)
+                .await;
             let _cleanup = remove_dir_confined(&base_dir, &self.boundary);
             return Err(err);
         }
@@ -658,21 +636,8 @@ impl WorktreeManager {
                 .run_apply(&canonical_workspace, carried_patch.as_bytes(), false, false)
                 .await?;
             if !apply_out.success {
-                let _cleanup_wt = self
-                    .git
-                    .run_in_dir(
-                        &repo.repo_root,
-                        "worktree remove",
-                        &[
-                            OsString::from("worktree"),
-                            OsString::from("remove"),
-                            OsString::from("--force"),
-                            canonical_workspace.as_os_str().to_os_string(),
-                        ],
-                        &[],
-                        None,
-                        None,
-                    )
+                let _discarded = self
+                    .discard_linked_worktree(&repo.repo_root, &canonical_workspace)
                     .await;
                 let _cleanup_dir = remove_dir_confined(&canonical_base, &self.boundary);
                 ensure_success("apply carried WIP into isolated workspace", apply_out)?;

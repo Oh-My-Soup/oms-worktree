@@ -21,7 +21,7 @@ use oms_platform_user::canonicalize;
 use oms_sdk::FixedClock;
 use oms_worktree::{
     AddWorktreeRequest, ApplyPatchOptions, BranchName, CapturePatchOptions, CapturedPatch,
-    ClearWorktreesOptions, ISOLATION_OWNER_FILENAME, IsolatedRunRequest, IsolationOwnerRecord,
+    ClearWorktreesRequest, ISOLATION_OWNER_FILENAME, IsolatedRunRequest, IsolationOwnerRecord,
     IsolationRunId, ManagedWorktreeKind, PatchApplyStatus, PatchCheckOutcome,
     RemoveWorktreeRequest, SessionSwitchRequest, SessionWorktreeTracker, WorktreeConfig,
     WorktreeError, WorktreeId, WorktreeManager, WorktreeMetaRecord, WorktreePresence,
@@ -532,9 +532,9 @@ async fn forged_in_dir_meta_without_protected_store_cannot_attribute_or_mutate_e
         .expect("forged task-isolation entry removes locally");
 
     let cleared = manager
-        .clear(ClearWorktreesOptions {
-            include_live: false,
-            dry_run: false,
+        .clear_worktrees(ClearWorktreesRequest {
+            force: true,
+            ..ClearWorktreesRequest::default()
         })
         .await
         .expect("orphan clear cleans remaining forged snapshot");
